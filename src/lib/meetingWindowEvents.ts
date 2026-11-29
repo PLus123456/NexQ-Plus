@@ -1,4 +1,5 @@
 import { emit, listen } from "@tauri-apps/api/event";
+import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { t } from "../i18n";
 import type { AIScenario, AudioMode, Meeting, WindowMeetingEndedEvent } from "./types";
 
@@ -49,6 +50,12 @@ export function acknowledgeOverlaySave(result: OverlaySaveResult): Promise<void>
 }
 
 export async function saveMeetingInOverlay(meetingId: string, saveTranscript: boolean): Promise<OverlayMeetingData | null> {
+  if (saveTranscript) {
+    // During recovery, a missing native window has no transcript to flush.
+    // Continue waiting for a save reply if the window lookup fails.
+    const overlay = await WebviewWindow.getByLabel("overlay").catch(() => undefined);
+    if (overlay === null) return null;
+  }
   const request: OverlaySaveRequest = { meetingId, requestId: crypto.randomUUID(), ...(saveTranscript ? { saveTranscript } : {}) };
   let finish!: (result: OverlaySaveResult) => void;
   const done = new Promise<OverlaySaveResult>((resolve) => { finish = resolve; });

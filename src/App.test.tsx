@@ -27,6 +27,7 @@ import type { AIScenario, AudioCaptureStatus } from "./lib/types";
 /** config.json, which both windows read and the launcher writes. */
 let savedConfig: Record<string, unknown> = {};
 let backendMeetingId: string | null = null;
+let backendWindowLabels: string[] | Error = [];
 let rejectTranscriptWrites = false;
 const backendCalls = vi.fn((_command: string, _args?: unknown) => {});
 const trackedCommands = new Set(["get_active_meeting_id", "stop_capture", "end_meeting", "append_transcript_segment", "rebuild_tray_menu"]);
@@ -53,6 +54,10 @@ async function launcherStartsMeeting(aiScenario: AIScenario) {
 beforeAll(() => {
   mockIPC((cmd, args) => {
     if (trackedCommands.has(cmd)) backendCalls(cmd, args);
+    if (cmd === "plugin:window|get_all_windows") {
+      if (backendWindowLabels instanceof Error) throw backendWindowLabels;
+      return backendWindowLabels;
+    }
     if (cmd === "plugin:store|load") return 1;
     if (cmd === "plugin:store|get") {
       const { key } = args as { key: string };
@@ -79,6 +84,7 @@ beforeEach(() => {
   emitted.mockReset();
   backendCalls.mockClear();
   backendMeetingId = null;
+  backendWindowLabels = ["launcher", "overlay"];
   rejectTranscriptWrites = false;
   resetSavedSegments();
 });
@@ -239,9 +245,28 @@ it("ends the backend meeting after the launcher reloads and ignores stale stop r
   expect(emitted).toHaveBeenCalledWith("nexq:save_overlay_meeting", expect.objectContaining({ saveTranscript: true }));
 });
 
+it("ends the backend meeting without waiting when the reloaded launcher has no native overlay window", async () => {
+  mockWindows("launcher");
+  backendMeetingId = "meeting-1";
+  backendWindowLabels = ["launcher"];
+  savedConfig = { firstRunCompleted: true };
+  render(<App />);
+  await act(async () => {
+    await listeners.get("tray_stop_meeting")?.({ payload: null });
+    await vi.waitFor(() => expect(emitted).toHaveBeenCalledWith("nexq:meeting_ended", {
+      meetingId: "meeting-1",
+      window: "launcher",
+    }));
+  });
+  expect(backendCalls).toHaveBeenCalledWith("stop_capture", { keepRecording: false, expectedMeetingId: "meeting-1" });
+  expect(backendCalls).toHaveBeenCalledWith("end_meeting", { meetingId: "meeting-1" });
+  expect(emitted).not.toHaveBeenCalledWith("nexq:save_overlay_meeting", expect.anything());
+});
+
 it("keeps the backend meeting open for retry if the overlay's final transcript write failed", async () => {
   mockWindows("launcher");
   backendMeetingId = "meeting-1";
+  backendWindowLabels = new Error("window lookup failed");
   savedConfig = { firstRunCompleted: true };
   render(<App />);
   let saveReply: { message: string } | { speakerAliases: []; saveFailed: boolean } = { message: "transcript write failed" };
