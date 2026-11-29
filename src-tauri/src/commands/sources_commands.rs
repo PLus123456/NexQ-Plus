@@ -40,6 +40,9 @@ use tauri_plugin_store::StoreExt;
 /// tests).
 pub trait SecretStore {
     fn get(&self, id: &str) -> Option<String>;
+    fn get_for_update(&self, id: &str) -> Option<String> {
+        self.get(id)
+    }
     fn set(&self, id: &str, value: &str) -> Result<(), String>;
     fn delete(&self, id: &str);
 }
@@ -56,6 +59,10 @@ impl SystemSecrets {
 impl SecretStore for SystemSecrets {
     fn get(&self, id: &str) -> Option<String> {
         self.0.get_key(id).ok().flatten()
+    }
+
+    fn get_for_update(&self, id: &str) -> Option<String> {
+        self.0.get_key_for_update(id).ok().flatten()
     }
 
     fn set(&self, id: &str, value: &str) -> Result<(), String> {
@@ -88,7 +95,7 @@ fn forget_leftovers(store: &dyn SecretStore, secrets: &[SecretValue]) {
 fn store_secrets<'a>(store: &dyn SecretStore, secrets: &'a [SecretValue]) -> Result<Vec<(&'a str, Option<String>)>, String> {
     let mut written = Vec::new();
     for secret in secrets {
-        let previous = store.get(&secret.credential_id);
+        let previous = store.get_for_update(&secret.credential_id);
         if let Err(e) = store.set(&secret.credential_id, &secret.value) {
             restore_secrets(store, written);
             return Err(crate::i18n::messages::credential_save_failed(crate::i18n::current_ui_language(), e));
@@ -673,7 +680,7 @@ fn save_form(
     taken_keys: &[String],
     old: Option<&McpServer>,
 ) -> Result<McpServer, String> {
-    let build = build_form_server(form, taken_keys, old, &|id| store.get(id).is_some())?;
+    let build = build_form_server(form, taken_keys, old, &|id| store.get_for_update(id).is_some())?;
     if old.is_none() {
         forget_leftovers(store, &build.secrets);
     }
@@ -703,7 +710,7 @@ pub fn save_mcp_server_form(
         None => None,
     };
     let store = SystemSecrets::new();
-    let build = build_form_server(&form, &saved_keys(&state), old.as_ref(), &|id| store.get(id).is_some())?;
+    let build = build_form_server(&form, &saved_keys(&state), old.as_ref(), &|id| store.get_for_update(id).is_some())?;
     let draft = PendingMcpServer::new(build.server, build.secrets, old);
     reserve_servers(&state, vec![draft]).map(|mut servers| servers.remove(0))
 }

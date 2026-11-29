@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use security_framework::passwords::{
     delete_generic_password, get_generic_password, set_generic_password,
@@ -25,6 +26,7 @@ use security_framework::passwords::{
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 
 const VAULT_ACCOUNT: &str = "vault";
+const READ_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
 
 fn service_name(account: &str) -> String {
     format!("{}{}", super::SERVICE_PREFIX, account)
@@ -71,31 +73,85 @@ struct Known {
     absent: HashSet<String>,
 }
 
+struct ReadFailure {
+    error: String,
+    retry_at: Instant,
+}
+
+#[derive(Clone, Copy)]
+enum ReadMode {
+    Background,
+    UserWrite,
+}
+
+struct Cache {
+    known: Option<Known>,
+    read_failures: BTreeMap<String, ReadFailure>,
+}
+
 struct Vault<I> {
     items: I,
-    known: Mutex<Option<Known>>,
+    cache: Mutex<Cache>,
 }
 
 static VAULT: Vault<Keychain> = Vault::new(Keychain);
 
 impl<I: Items> Vault<I> {
     const fn new(items: I) -> Self {
-        Self { items, known: Mutex::new(None) }
+        Self {
+            items,
+            cache: Mutex::new(Cache { known: None, read_failures: BTreeMap::new() }),
+        }
     }
 
     /// Runs `f` on what is known, reading the vault first if this run hasn't
-    /// (the lock is held meanwhile, so a password prompt is shown once).
-    fn with_known<T>(&self, f: impl FnOnce(&I, &mut Known) -> Result<T, String>) -> Result<T, String> {
-        let mut guard = self.known.lock().map_err(|_| "Keychain cache lock poisoned".to_string())?;
-        if guard.is_none() {
-            let keys = match self.items.get(VAULT_ACCOUNT)? {
-                Some(bytes) => serde_json::from_slice(&bytes)
-                    .map_err(|_| "The keychain vault is not valid JSON".to_string())?,
-                None => BTreeMap::new(),
-            };
-            *guard = Some(Known { keys, absent: HashSet::new() });
+    /// (the lock serializes both the prompt and its result).
+    fn with_known<T>(
+        &self,
+        mode: ReadMode,
+        f: impl FnOnce(&I, &mut Known, &mut BTreeMap<String, ReadFailure>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut guard = self.cache.lock().map_err(|_| "Keychain cache lock poisoned".to_string())?;
+        let Cache { known, read_failures } = &mut *guard;
+        if known.is_none() {
+            let keys = Self::read_item(read_failures, VAULT_ACCOUNT, mode, || {
+                match self.items.get(VAULT_ACCOUNT)? {
+                    Some(bytes) => serde_json::from_slice(&bytes)
+                        .map_err(|_| "The keychain vault is not valid JSON".to_string()),
+                    None => Ok(BTreeMap::new()),
+                }
+            })?;
+            *known = Some(Known { keys, absent: HashSet::new() });
         }
-        f(&self.items, guard.as_mut().expect("read above"))
+        f(&self.items, known.as_mut().expect("read above"), read_failures)
+    }
+
+    /// Reuse a failed background read until it expires. A settings write
+    /// may immediately retry because it needs the vault or the old value.
+    fn read_item<T>(
+        read_failures: &mut BTreeMap<String, ReadFailure>,
+        account: &str,
+        mode: ReadMode,
+        read: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        if matches!(mode, ReadMode::Background) {
+            if let Some(failure) = read_failures.get(account).filter(|failure| Instant::now() < failure.retry_at) {
+                return Err(failure.error.clone());
+            }
+        }
+        let result = read();
+        match &result {
+            Ok(_) => {
+                read_failures.remove(account);
+            }
+            Err(error) => {
+                read_failures.insert(account.to_string(), ReadFailure {
+                    error: error.clone(),
+                    retry_at: Instant::now() + READ_FAILURE_COOLDOWN,
+                });
+            }
+        }
+        result
     }
 
     /// Saves the vault with `provider` set to `key` (empty: deleted).
@@ -123,27 +179,35 @@ impl<I: Items> Vault<I> {
     }
 
     fn write(&self, provider: &str, key: &str) -> Result<(), String> {
-        self.with_known(|items, known| {
+        self.with_known(ReadMode::UserWrite, |items, known, read_failures| {
             Self::put(items, known, provider, key)?;
+            read_failures.remove(provider);
             Self::remove_old(items, known, provider);
             Ok(())
         })
     }
 
     fn read(&self, provider: &str) -> Result<Option<String>, String> {
-        self.with_known(|items, known| {
+        self.read_with_mode(provider, ReadMode::Background)
+    }
+
+    fn read_with_mode(&self, provider: &str, mode: ReadMode) -> Result<Option<String>, String> {
+        self.with_known(mode, |items, known, read_failures| {
             if let Some(key) = known.keys.get(provider) {
                 return Ok(Some(key.clone()).filter(|k| !k.is_empty()));
             }
             if known.absent.contains(provider) {
                 return Ok(None);
             }
-            let Some(bytes) = items.get(provider)? else {
+            let Some(key) = Self::read_item(read_failures, provider, mode, || {
+                items.get(provider)?
+                    .map(|bytes| String::from_utf8(bytes)
+                        .map_err(|_| format!("Keychain item for {provider} is not valid UTF-8")))
+                    .transpose()
+            })? else {
                 known.absent.insert(provider.to_string());
                 return Ok(None);
             };
-            let key = String::from_utf8(bytes)
-                .map_err(|_| format!("Keychain item for {} is not valid UTF-8", provider))?;
             if key.is_empty() {
                 return Ok(None);
             }
@@ -157,10 +221,11 @@ impl<I: Items> Vault<I> {
 
     /// Deleting a missing key is not an error.
     fn delete(&self, provider: &str) -> Result<(), String> {
-        self.with_known(|items, known| {
+        self.with_known(ReadMode::UserWrite, |items, known, read_failures| {
             if !known.keys.get(provider).is_some_and(|k| k.is_empty()) {
                 Self::put(items, known, provider, "")?;
             }
+            read_failures.remove(provider);
             Self::remove_old(items, known, provider);
             Ok(())
         })
@@ -175,6 +240,10 @@ pub fn credential_write(provider: &str, key: &str) -> Result<(), String> {
 /// Read a credential. Returns None if it does not exist.
 pub fn credential_read(provider: &str) -> Result<Option<String>, String> {
     VAULT.read(provider)
+}
+
+pub fn credential_read_for_update(provider: &str) -> Result<Option<String>, String> {
+    VAULT.read_with_mode(provider, ReadMode::UserWrite)
 }
 
 /// Delete a credential. Deleting a missing item is not an error.
@@ -193,11 +262,15 @@ mod tests {
     struct Memory {
         items: RefCell<HashMap<String, Vec<u8>>>,
         reads: RefCell<HashMap<String, usize>>,
+        read_errors: RefCell<HashMap<String, String>>,
     }
 
     impl Items for Memory {
         fn get(&self, account: &str) -> Result<Option<Vec<u8>>, String> {
             *self.reads.borrow_mut().entry(account.to_string()).or_default() += 1;
+            if let Some(error) = self.read_errors.borrow().get(account) {
+                return Err(error.clone());
+            }
             Ok(self.items.borrow().get(account).cloned())
         }
 
@@ -228,6 +301,61 @@ mod tests {
 
     fn reads(vault: &Vault<Memory>, account: &str) -> usize {
         vault.items.reads.borrow().get(account).copied().unwrap_or(0)
+    }
+
+    fn deny_read(vault: &Vault<Memory>, account: &str) {
+        vault.items.read_errors.borrow_mut().insert(account.to_string(), "Access denied".to_string());
+    }
+
+    #[test]
+    fn a_denied_vault_read_is_reused_across_providers_until_the_cooldown_expires() {
+        let vault = Vault::new(memory(&[(VAULT_ACCOUNT, r#"{"openai":"sk-o"}"#)]));
+        deny_read(&vault, VAULT_ACCOUNT);
+        let denied = vault.read("openai").unwrap_err();
+        assert_eq!(vault.read("soniox_us"), Err(denied));
+        assert_eq!(reads(&vault, VAULT_ACCOUNT), 1);
+
+        vault.items.read_errors.borrow_mut().remove(VAULT_ACCOUNT);
+        vault.cache.lock().unwrap().read_failures.get_mut(VAULT_ACCOUNT).unwrap().retry_at = Instant::now();
+        assert_eq!(vault.read("openai").unwrap().as_deref(), Some("sk-o"));
+        assert_eq!(reads(&vault, VAULT_ACCOUNT), 2);
+    }
+
+    #[test]
+    fn a_denied_legacy_item_reads_once_and_does_not_block_other_keys() {
+        let vault = Vault::new(memory(&[(VAULT_ACCOUNT, r#"{"openai":"sk-o"}"#), ("deepl", "legacy")]));
+        deny_read(&vault, "deepl");
+        let denied = vault.read("deepl").unwrap_err();
+        assert_eq!(vault.read("openai").unwrap().as_deref(), Some("sk-o"));
+        assert_eq!(vault.read("deepl"), Err(denied));
+        assert_eq!(reads(&vault, "deepl"), 1);
+    }
+
+    #[test]
+    fn an_explicit_write_retries_the_vault_during_the_cooldown() {
+        let vault = Vault::new(memory(&[(VAULT_ACCOUNT, r#"{"openai":"sk-o"}"#)]));
+        deny_read(&vault, VAULT_ACCOUNT);
+        let denied = vault.read("openai").unwrap_err();
+        vault.items.read_errors.borrow_mut().remove(VAULT_ACCOUNT);
+        assert_eq!(vault.read("openai"), Err(denied));
+
+        vault.write("deepl", "candidate").unwrap();
+        assert_eq!(reads(&vault, VAULT_ACCOUNT), 2);
+        assert_eq!(vault.read("openai").unwrap().as_deref(), Some("sk-o"));
+        assert_eq!(vault.read("deepl").unwrap().as_deref(), Some("candidate"));
+    }
+
+    #[test]
+    fn a_rollback_snapshot_retries_the_old_item_during_the_cooldown() {
+        let vault = Vault::new(memory(&[("deepl", "previous")]));
+        deny_read(&vault, "deepl");
+        let denied = vault.read("deepl").unwrap_err();
+        vault.items.read_errors.borrow_mut().remove("deepl");
+        assert_eq!(vault.read("deepl"), Err(denied));
+
+        let previous = vault.read_with_mode("deepl", ReadMode::UserWrite).unwrap();
+        assert_eq!(previous.as_deref(), Some("previous"));
+        assert_eq!(reads(&vault, "deepl"), 2);
     }
 
     #[test]

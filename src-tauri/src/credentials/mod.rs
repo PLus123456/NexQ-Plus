@@ -51,7 +51,7 @@ impl CredentialManager {
         region_slot: &str,
         region: &str,
     ) -> Result<(), String> {
-        let previous_key = self.get_key(key_slot)?;
+        let previous_key = self.get_key_for_update(key_slot)?;
         self.store_key(key_slot, key)?;
         if let Err(error) = self.store_key(region_slot, region) {
             let rollback = match previous_key {
@@ -70,6 +70,16 @@ impl CredentialManager {
     pub fn get_key(&self, provider: &str) -> Result<Option<String>, String> {
         let provider = Self::normalize_provider(provider);
         backend::credential_read(&provider).map(|key| key.filter(|value| !value.is_empty()))
+    }
+
+    /// Reads the previous value for an explicit credential update.
+    pub(crate) fn get_key_for_update(&self, provider: &str) -> Result<Option<String>, String> {
+        let provider = Self::normalize_provider(provider);
+        #[cfg(target_os = "macos")]
+        let key = backend::credential_read_for_update(&provider)?;
+        #[cfg(not(target_os = "macos"))]
+        let key = backend::credential_read(&provider)?;
+        Ok(key.filter(|value| !value.is_empty()))
     }
 
     /// Delete the API key for the given provider.

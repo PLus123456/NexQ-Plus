@@ -54,6 +54,9 @@ pub fn now_ms() -> i64 {
 /// Where secrets live: the OS keychain, or memory in tests.
 pub trait SecretStore: Send + Sync {
     fn get(&self, account: &str) -> Result<Option<String>, String>;
+    fn get_for_update(&self, account: &str) -> Result<Option<String>, String> {
+        self.get(account)
+    }
     fn set(&self, account: &str, value: &str) -> Result<(), String>;
     fn delete(&self, account: &str) -> Result<(), String>;
 }
@@ -64,6 +67,10 @@ pub struct KeychainSecrets;
 impl SecretStore for KeychainSecrets {
     fn get(&self, account: &str) -> Result<Option<String>, String> {
         crate::credentials::CredentialManager::new().get_key(account)
+    }
+
+    fn get_for_update(&self, account: &str) -> Result<Option<String>, String> {
+        crate::credentials::CredentialManager::new().get_key_for_update(account)
     }
 
     fn set(&self, account: &str, value: &str) -> Result<(), String> {
@@ -716,7 +723,7 @@ impl LlmRegistry {
         let updates: BTreeMap<_, _> = plan.delete.into_iter().map(|account| (account, None))
             .chain(plan.write.into_iter().map(|(account, value)| (account, Some(value))))
             .collect();
-        let previous = updates.keys().map(|account| self.inner.secrets.get(account))
+        let previous = updates.keys().map(|account| self.inner.secrets.get_for_update(account))
             .collect::<Result<Vec<_>, _>>()?;
         let mut written = Vec::new();
         let result = (|| {
