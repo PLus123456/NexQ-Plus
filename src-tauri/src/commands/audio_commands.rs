@@ -465,8 +465,9 @@ async fn edit_audio_manager<T: Send + 'static>(
 async fn finish_capture_tasks(tasks: &mut Vec<tokio::task::JoinHandle<()>>, budget: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + budget;
     let mut complete = true;
-    while let Some(mut task) = tasks.pop() {
-        match tokio::time::timeout_at(deadline, &mut task).await {
+    // Keep a pending task in the list so a forced quit can abort it too.
+    while let Some(task) = tasks.last_mut() {
+        match tokio::time::timeout_at(deadline, &mut *task).await {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
                 complete = false;
@@ -478,6 +479,7 @@ async fn finish_capture_tasks(tasks: &mut Vec<tokio::task::JoinHandle<()>>, budg
                 let _ = task.await;
             }
         }
+        tasks.pop();
     }
     complete
 }
@@ -527,7 +529,17 @@ async fn drain_capture(
     if was_capturing {
         let _ = app.emit("audio_capture_stopped", ());
     }
-    if !finish_capture_tasks(tasks, budget).await {
+    let drained = tokio::select! {
+        biased;
+        drained = finish_capture_tasks(tasks, budget) => drained,
+        _ = super::updater_commands::wait_for_forced_quit() => {
+            for task in tasks.drain(..) {
+                task.abort();
+            }
+            false
+        }
+    };
+    if !drained {
         crate::stt::emit_stt_debug(app, "warn", "audio", "Some audio/STT tasks did not drain completely");
     }
     restore_default_device_if_overridden(state, app);

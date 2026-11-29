@@ -12,6 +12,7 @@ const registerFailure = vi.hoisted(() => ({ key: "" }));
 const emitted = vi.hoisted(() => [] as Array<[string, unknown]>);
 const overlayWindow = vi.hoisted(() => ({ visible: false }));
 const invoked = vi.hoisted(() => [] as Array<[string, Record<string, unknown> | undefined]>);
+const backendMeeting = vi.hoisted(() => ({ id: null as string | null }));
 vi.mock("@tauri-apps/plugin-global-shortcut", () => ({
   register: async (key: string, handler: (event: { state: string }) => void) => {
     shortcutCalls.push(["register", key]);
@@ -38,7 +39,10 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: async (command: string, args?: Record<string, unknown>) => {
     invoked.push([command, args]);
     if (command === "start_capture" && captureFailure.message) throw captureFailure.message;
+    if (command === "get_active_meeting_id") return backendMeeting.id;
+    if (command === "list_meetings") return "[]";
     if (command === "start_meeting") {
+      if (backendMeeting.id) throw new Error("A meeting is already underway");
       const meeting: Meeting = {
         id: "shortcut-meeting", title: "Shortcut meeting", start_time: "2026-10-24T00:00:00Z",
         end_time: null, duration_seconds: null, transcript: [], ai_interactions: [],
@@ -80,6 +84,7 @@ beforeEach(() => {
   invoked.length = 0;
   emitted.length = 0;
   overlayWindow.visible = false;
+  backendMeeting.id = null;
   shortcuts.clear();
   shortcutCalls.length = 0;
   captureFailure.message = "";
@@ -106,6 +111,19 @@ it("starts recording in the launcher that owns Web Speech when the overlay loads
   await waitFor(() => expect(launcher.getState().isRecording).toBe(true));
   expect(launcher.getState().activeMeeting?.id).toBe("shortcut-meeting");
   expect(overlay.getState().isRecording).toBe(false);
+});
+
+it("ends the backend meeting with Cmd+M after the launcher reloads", async () => {
+  const meetingId = "meeting-before-reload";
+  backendMeeting.id = meetingId;
+  const launcher = await mountWindow("launcher");
+  expect(launcher.getState().activeMeeting).toBeNull();
+
+  await act(async () => { shortcuts.get("CmdOrCtrl+M")!({ state: "Pressed" }); });
+  await waitFor(() => expect(invoked).toContainEqual(["end_meeting", { meetingId }]));
+  expect(invoked).toContainEqual(["stop_capture", { keepRecording: false, expectedMeetingId: meetingId }]);
+  expect(invoked.some(([command]) => command === "start_meeting")).toBe(false);
+  expect(emitted).toContainEqual(["nexq:meeting_ended", { meetingId, window: "launcher" }]);
 });
 
 it("opens Settings in whichever meeting window is visible", async () => {

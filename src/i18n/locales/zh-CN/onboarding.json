@@ -1,6 +1,8 @@
 {
   "app": {
     "starting": "正在启动 {{appName}}…",
+    "quitSavingRecording": "正在保存录音，完成后将自动退出。再次退出可立即关闭 NexQ。",
+    "quitFailed": "未能完成保存。再次退出可立即关闭 NexQ，未保存的内容可能丢失。",
     "errors": {
       "app": "{{appName}} 出错了",
       "overlay": "悬浮窗加载失败",
@@ -16,7 +18,8 @@
     "endTimeout": "会议未能及时结束。",
     "noSpeakerSeparation": "本地语音识别不支持说话人分离，所有发言都会标为“现场”。",
     "captureFailed": "音频采集失败：{{detail}}",
-    "endFailed": "会议没能在数据库里结束，仍在进行中，请再按一次“结束”。"
+    "endFailed": "会议没能在数据库里结束，仍在进行中，请再按一次“结束”。",
+    "detailsSaveFailed": "会议已结束，部分会议详情未能保存。"
   },
   "wizard": {
     "title": "首次设置",

@@ -23,8 +23,10 @@ const UPDATE_CHECK_LIMIT: Duration = Duration::from_secs(30);
 const RECORDING_WAIT_LIMIT: Duration = Duration::from_secs(120);
 /// A quit during startup waits for capture to connect and drain before saving.
 const MEETING_END_LIMIT: Duration = Duration::from_secs(120);
-/// How long quit waits for the last recording before leaving the app open.
+/// How long quit waits for recording compression or history cleanup.
 const QUIT_RECORDING_WAIT_LIMIT: Duration = Duration::from_secs(600);
+/// A repeated quit still gives the native recorder and database a chance to finish.
+const FORCE_QUIT_LIMIT: Duration = Duration::from_secs(5);
 
 /// Passed to the installer for an install on quit. The NSIS installer
 /// forwards everything after `/ARGS` to the NexQ it relaunches (`/R`), and
@@ -45,7 +47,11 @@ where
 const QUIT_IDLE: u8 = 0;
 const QUIT_SAVING: u8 = 1;
 const QUIT_READY: u8 = 2;
+const QUIT_FAILED: u8 = 3;
+const QUIT_FORCING: u8 = 4;
+const QUIT_FINISHING: u8 = 5;
 static QUIT_STATE: AtomicU8 = AtomicU8::new(QUIT_IDLE);
+static FORCE_QUIT: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Information about an available update.
 #[derive(Debug, Clone, Serialize)]
@@ -253,8 +259,8 @@ pub async fn install_update_now(app: AppHandle, state: State<'_, AppState>) -> R
     if state.meeting_active.load(Ordering::SeqCst) {
         return Err("End the meeting before updating".to_string());
     }
-    if !wait_for_recordings(&state, RECORDING_WAIT_LIMIT).await {
-        return Err("Still saving the last recording — try again in a moment".to_string());
+    if !wait_for_recording_work(&state, RECORDING_WAIT_LIMIT).await {
+        return Err("Still saving a recording or deleting meeting history — try again in a moment".to_string());
     }
     if quit_pending() {
         return Err("NexQ is already quitting".to_string());
@@ -277,10 +283,10 @@ pub async fn install_update_now(app: AppHandle, state: State<'_, AppState>) -> R
     }
 }
 
-/// Wait until no post-meeting recording pipeline is running. Returns false on timeout.
-async fn wait_for_recordings(state: &AppState, limit: Duration) -> bool {
+/// Wait for recording pipelines and history cleanup. Returns false on timeout.
+async fn wait_for_recording_work(state: &AppState, limit: Duration) -> bool {
     let deadline = Instant::now() + limit;
-    while state.recording_jobs.load(Ordering::SeqCst) > 0 {
+    while state.has_pending_recording_work() {
         if Instant::now() >= deadline {
             return false;
         }
@@ -316,7 +322,21 @@ fn install_downloaded(p: &PendingUpdate, why: InstallFor) -> Result<(), String> 
 /// True while a quit is saving the meeting and its recordings or exiting.
 /// Tray actions that would start new work are ignored meanwhile.
 pub fn quit_pending() -> bool {
-    QUIT_STATE.load(Ordering::SeqCst) != QUIT_IDLE
+    !matches!(QUIT_STATE.load(Ordering::SeqCst), QUIT_IDLE | QUIT_FAILED)
+}
+
+/// Starting a new meeting also starts a fresh attempt to save on quit.
+pub(super) fn reset_failed_quit(app: &AppHandle) {
+    if QUIT_STATE.compare_exchange(QUIT_FAILED, QUIT_IDLE, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+        let _ = app.emit("nexq:quit_reset", ());
+    }
+}
+
+pub(super) async fn wait_for_forced_quit() {
+    let notified = FORCE_QUIT.notified();
+    if !matches!(QUIT_STATE.load(Ordering::SeqCst), QUIT_FORCING | QUIT_READY) {
+        notified.await;
+    }
 }
 
 /// Whether a quit is deferred (waiting for meeting data to save), so
@@ -326,28 +346,156 @@ pub fn is_quit_pending() -> bool {
     quit_pending()
 }
 
-/// `RunEvent::ExitRequested` handler (tray Quit calls `app.exit(0)`).
-pub fn on_exit_requested(app: &AppHandle, api: &ExitRequestApi, code: i32) {
-    match QUIT_STATE.compare_exchange(QUIT_IDLE, QUIT_SAVING, Ordering::SeqCst, Ordering::SeqCst) {
-        Ok(_) => {
+#[derive(Debug, PartialEq, Eq)]
+enum QuitAction {
+    Prepare,
+    Force,
+    Wait,
+    Allow,
+}
+
+fn request_quit(state: &AtomicU8, explicit: bool) -> QuitAction {
+    loop {
+        let current = state.load(Ordering::SeqCst);
+        let (next, action) = match current {
+            QUIT_IDLE => (QUIT_SAVING, QuitAction::Prepare),
+            QUIT_SAVING | QUIT_FAILED if explicit => (QUIT_FORCING, QuitAction::Force),
+            QUIT_READY => return QuitAction::Allow,
+            _ => return QuitAction::Wait,
+        };
+        if state.compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            return action;
+        }
+    }
+}
+
+fn mark_quit_failed(state: &AtomicU8) -> bool {
+    state.compare_exchange(QUIT_SAVING, QUIT_FAILED, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
+
+/// `RunEvent::ExitRequested` handler (tray Quit calls `app.exit(0)`). A
+/// window destruction can produce an implicit request, which isn't a second click.
+pub fn on_exit_requested(app: &AppHandle, api: &ExitRequestApi, code: Option<i32>) {
+    match request_quit(&QUIT_STATE, code.is_some()) {
+        QuitAction::Prepare => {
             api.prevent_exit();
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
-                match prepare_quit(&app).await {
-                    Ok(()) => {
-                        QUIT_STATE.store(QUIT_READY, Ordering::SeqCst);
-                        app.exit(code);
+                let prepared = tokio::select! {
+                    prepared = prepare_quit(&app) => prepared,
+                    _ = wait_for_forced_quit() => return,
+                };
+                match prepared {
+                    Ok(()) if QUIT_STATE.compare_exchange(QUIT_FINISHING, QUIT_READY, Ordering::SeqCst, Ordering::SeqCst).is_ok() => {
+                        app.exit(code.unwrap_or(0));
                     }
-                    Err(e) => {
+                    Err(e) if mark_quit_failed(&QUIT_STATE) => {
                         log::warn!("Quit deferred work failed, leaving NexQ open: {e}");
-                        QUIT_STATE.store(QUIT_IDLE, Ordering::SeqCst);
-                        let _ = app.emit("nexq:quit_failed", ());
+                        emit_quit_notice(&app, "nexq:quit_failed", QUIT_FAILED);
                     }
+                    _ => {}
                 }
             });
         }
-        Err(QUIT_READY) => {}
-        Err(_) => api.prevent_exit(),
+        QuitAction::Force => {
+            api.prevent_exit();
+            FORCE_QUIT.notify_waiters();
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                // Keep the hard wait separate from cleanup, which may be blocked
+                // by a device, the lifecycle lock or a synchronous database call.
+                let cleanup_app = app.clone();
+                let cleanup = tokio::spawn(async move {
+                    super::meeting_commands::force_end_active_meeting(&cleanup_app).await
+                });
+                match tokio::time::timeout(FORCE_QUIT_LIMIT, cleanup).await {
+                    Ok(Ok(Ok(()))) => {}
+                    Ok(Ok(Err(error))) => log::warn!("Forced quit meeting cleanup failed: {error}"),
+                    Ok(Err(error)) => log::warn!("Forced quit cleanup task failed: {error}"),
+                    Err(_) => log::warn!("Forced quit meeting cleanup timed out"),
+                }
+                QUIT_STATE.store(QUIT_READY, Ordering::SeqCst);
+                app.exit(code.unwrap_or(0));
+            });
+        }
+        QuitAction::Allow => {}
+        QuitAction::Wait => api.prevent_exit(),
+    }
+}
+
+fn emit_quit_notice(app: &AppHandle, event: &str, expected_state: u8) {
+    if QUIT_STATE.load(Ordering::SeqCst) != expected_state {
+        return;
+    }
+    let any_visible = ["launcher", "overlay"].into_iter().any(|label| {
+        app.get_webview_window(label).is_some_and(|window| {
+            window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false)
+        })
+    });
+    if !any_visible {
+        crate::show_launcher(app);
+    }
+    if QUIT_STATE.load(Ordering::SeqCst) == expected_state {
+        let _ = app.emit(event, ());
+    }
+}
+
+/// Native macOS quit can continue immediately if nothing needs saving. Try
+/// the lifecycle lock so a meeting still in startup can't slip through.
+#[cfg(target_os = "macos")]
+pub(crate) fn defer_native_quit(app: &AppHandle) -> bool {
+    let current = QUIT_STATE.load(Ordering::SeqCst);
+    match current {
+        QUIT_READY => return false,
+        QUIT_IDLE | QUIT_FAILED => {}
+        _ => return true,
+    }
+    let Some(state) = app.try_state::<AppState>() else {
+        return false;
+    };
+    let Ok(_lifecycle) = state.meeting_lifecycle.try_lock() else {
+        return true;
+    };
+    if state.meeting_active.load(Ordering::SeqCst) || state.has_pending_recording_work() {
+        return true;
+    }
+    let version = match state.pending_update.try_lock() {
+        Ok(pending) => pending.as_ref().map(|update| update.info.version.clone()),
+        Err(_) => return true,
+    };
+    if version.as_deref().is_some_and(|version| {
+        auto_update_enabled(app) && skipped_version(app).as_deref() != Some(version)
+    }) {
+        return true;
+    }
+    matches!(
+        QUIT_STATE.compare_exchange(current, QUIT_READY, Ordering::SeqCst, Ordering::SeqCst),
+        Err(observed) if observed != QUIT_READY
+    )
+}
+
+#[cfg(test)]
+mod quit_tests {
+    use super::*;
+
+    #[test]
+    fn quit_after_a_failed_save_forces_exit() {
+        let state = AtomicU8::new(QUIT_IDLE);
+        assert_eq!(request_quit(&state, true), QuitAction::Prepare);
+        assert!(mark_quit_failed(&state));
+        assert_eq!(request_quit(&state, true), QuitAction::Force);
+        assert_eq!(request_quit(&state, true), QuitAction::Wait);
+    }
+
+    #[test]
+    fn quit_during_recording_save_forces_exit() {
+        let state = AtomicU8::new(QUIT_IDLE);
+        assert_eq!(request_quit(&state, true), QuitAction::Prepare);
+        assert_eq!(request_quit(&state, false), QuitAction::Wait);
+        assert_eq!(request_quit(&state, true), QuitAction::Force);
+        assert_eq!(request_quit(&state, true), QuitAction::Wait);
+        assert!(!mark_quit_failed(&state));
     }
 }
 
@@ -355,25 +503,30 @@ async fn prepare_quit(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
     let meeting_id = {
         let _lifecycle = state.meeting_lifecycle.lock().await;
-        let live = state
-            .live_meeting
-            .lock()
-            .map_err(|_| "Live meeting lock poisoned")?;
-        live.as_ref().map(|meeting| meeting.id.clone())
+        super::meeting_commands::active_meeting_id(&state)?
     };
     if let Some(meeting_id) = meeting_id {
         end_meeting_on_quit(app, &state, &meeting_id).await?;
     }
-    if !wait_for_recordings(&state, QUIT_RECORDING_WAIT_LIMIT).await {
-        return Err("The recording is still saving".to_string());
+    if state.recording_jobs.load(Ordering::SeqCst) > 0 {
+        emit_quit_notice(app, "nexq:quit_saving_recording", QUIT_SAVING);
     }
+    let work_drained = wait_for_recording_work(&state, QUIT_RECORDING_WAIT_LIMIT).await;
 
     let _lifecycle = state.meeting_lifecycle.lock().await;
     if state.meeting_active.load(Ordering::SeqCst) {
         return Err("The meeting is still active".to_string());
     }
-    if let Err(e) = install_on_quit(app, &state) {
-        log::error!("Install on quit failed: {e}");
+    // A repeat request can force a quit during saving, but must not interrupt
+    // an updater that has already started replacing files.
+    if QUIT_STATE.compare_exchange(QUIT_SAVING, QUIT_FINISHING, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+        if work_drained {
+            if let Err(e) = install_on_quit(app, &state) {
+                log::error!("Install on quit failed: {e}");
+            }
+        } else {
+            log::warn!("Recording compression or history cleanup did not finish before quitting");
+        }
     }
     Ok(())
 }
@@ -414,7 +567,7 @@ async fn end_meeting_on_quit(
     });
 
     let mut retry = tokio::time::interval(Duration::from_secs(2));
-    let result = tokio::time::timeout(MEETING_END_LIMIT, async {
+    let save = tokio::time::timeout(MEETING_END_LIMIT, async {
         loop {
             tokio::select! {
                 Some(outcome) = receive.recv() => return outcome,
@@ -429,10 +582,24 @@ async fn end_meeting_on_quit(
                 }
             }
         }
-    }).await;
-    app.unlisten(ended);
-    app.unlisten(failed);
+    });
+    // Remove both listeners even when a repeat quit interrupts the wait.
+    let _listeners = MeetingEndListeners { app, ended, failed };
+    let result = save.await;
     result.unwrap_or_else(|_| Err("Timed out waiting for the meeting to be saved".to_string()))
+}
+
+struct MeetingEndListeners<'a> {
+    app: &'a AppHandle,
+    ended: tauri::EventId,
+    failed: tauri::EventId,
+}
+
+impl Drop for MeetingEndListeners<'_> {
+    fn drop(&mut self) {
+        self.app.unlisten(self.ended);
+        self.app.unlisten(self.failed);
+    }
 }
 
 fn install_on_quit(app: &AppHandle, state: &AppState) -> Result<(), String> {
@@ -472,7 +639,7 @@ fn skipped_version(app: &AppHandle) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_post_update_quit, wait_for_recordings, AppState, Duration, Ordering,
+        is_post_update_quit, wait_for_recording_work, AppState, Duration, Ordering,
         POST_UPDATE_QUIT_ARG,
     };
 
@@ -503,8 +670,8 @@ mod tests {
     async fn only_finishes_waiting_when_recording_jobs_are_drained() {
         let state = AppState::new();
         state.recording_jobs.store(1, Ordering::SeqCst);
-        assert!(!wait_for_recordings(&state, Duration::ZERO).await);
+        assert!(!wait_for_recording_work(&state, Duration::ZERO).await);
         state.recording_jobs.store(0, Ordering::SeqCst);
-        assert!(wait_for_recordings(&state, Duration::ZERO).await);
+        assert!(wait_for_recording_work(&state, Duration::ZERO).await);
     }
 }

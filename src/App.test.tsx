@@ -1,17 +1,18 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Windows talk over Tauri events, and there is no other window here: keep the
 // handlers so a test can deliver what the launcher sends.
 const listeners = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => unknown>());
+const emitted = vi.hoisted(() => vi.fn(async (_name: string, _payload?: unknown) => {}));
 vi.mock("@tauri-apps/api/event", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@tauri-apps/api/event")>()),
   listen: (name: string, handler: (event: { payload: unknown }) => unknown) => {
     listeners.set(name, handler);
     return Promise.resolve(() => {});
   },
-  emit: () => Promise.resolve(),
+  emit: emitted,
 }));
 
 import App from "./App";
@@ -19,10 +20,16 @@ import { useMeetingStore } from "./stores/meetingStore";
 import { useScenarioStore } from "./stores/scenarioStore";
 import { useAIActionsStore } from "./stores/aiActionsStore";
 import { useToastStore } from "./stores/toastStore";
+import { useTranscriptStore } from "./stores/transcriptStore";
+import { resetSavedSegments } from "./lib/transcriptPersistence";
 import type { AIScenario, AudioCaptureStatus } from "./lib/types";
 
 /** config.json, which both windows read and the launcher writes. */
 let savedConfig: Record<string, unknown> = {};
+let backendMeetingId: string | null = null;
+let rejectTranscriptWrites = false;
+const backendCalls = vi.fn((_command: string, _args?: unknown) => {});
+const trackedCommands = new Set(["get_active_meeting_id", "stop_capture", "end_meeting", "append_transcript_segment", "rebuild_tray_menu"]);
 
 const defaultAIConfigs = useAIActionsStore.getState().configs;
 
@@ -44,8 +51,8 @@ async function launcherStartsMeeting(aiScenario: AIScenario) {
 }
 
 beforeAll(() => {
-  mockWindows("overlay");
   mockIPC((cmd, args) => {
+    if (trackedCommands.has(cmd)) backendCalls(cmd, args);
     if (cmd === "plugin:store|load") return 1;
     if (cmd === "plugin:store|get") {
       const { key } = args as { key: string };
@@ -53,6 +60,9 @@ beforeAll(() => {
     }
     if (cmd === "list_meetings") return "[]"; // Sent as a JSON string, like the two below
     if (cmd === "get_rag_status" || cmd === "get_token_budget") return "null";
+    if (cmd === "get_active_meeting_id") return backendMeetingId;
+    if (cmd === "end_meeting") backendMeetingId = null;
+    if (cmd === "append_transcript_segment" && rejectTranscriptWrites) throw new Error("transcript write failed");
     return [];
   }, { shouldMockEvents: true });
   vi.stubGlobal("ResizeObserver", class {
@@ -64,13 +74,24 @@ beforeAll(() => {
   Element.prototype.scrollTo = () => {};
 });
 
+beforeEach(() => {
+  mockWindows("overlay");
+  emitted.mockReset();
+  backendCalls.mockClear();
+  backendMeetingId = null;
+  rejectTranscriptWrites = false;
+  resetSavedSegments();
+});
+
 afterEach(() => {
   cleanup();
   listeners.clear();
   useMeetingStore.getState().stopTimer();
-  useMeetingStore.setState({ activeMeeting: null, currentView: "launcher", isRecording: false });
+  useMeetingStore.setState({ activeMeeting: null, currentView: "launcher", isRecording: false, isEndingMeeting: false });
   useScenarioStore.setState({ activeScenarioId: "team_meeting", customScenarios: [], scenarioOverrides: {} });
   useAIActionsStore.setState({ configs: defaultAIConfigs });
+  useToastStore.setState({ toasts: [] });
+  useTranscriptStore.getState().clearSegments();
 });
 
 describe("scenarios saved by another window", () => {
@@ -146,6 +167,141 @@ it("does not handle the launcher's tray start or Settings actions in the overlay
   await launchOverlayOn("team_meeting");
   expect(listeners.has("tray_start_meeting")).toBe(false);
   expect(listeners.has("tray_open_settings")).toBe(false);
+});
+
+it("acknowledges a save request after the overlay has reloaded without the meeting", async () => {
+  await launchOverlayOn("team_meeting");
+  const payload = { meetingId: "meeting-1", requestId: "save-1" };
+  await act(async () => {
+    await listeners.get("nexq:save_overlay_meeting")?.({ payload });
+  });
+  expect(emitted).toHaveBeenCalledWith("nexq:overlay_meeting_saved", { ...payload, notFound: true });
+});
+
+it.each([
+  { rejects: false, reply: { saveFailed: false } },
+  { rejects: true, reply: { message: expect.stringMatching(/transcript/i) } },
+])("saves final transcript from the overlay after a launcher reload (write rejects: $rejects)", async ({ rejects, reply }) => {
+  await launchOverlayOn("team_meeting");
+  await launcherStartsMeeting("team_meeting");
+  useTranscriptStore.getState().appendSegment({
+    id: "final-tail",
+    text: "Spoken after the launcher reloaded",
+    speaker: "Them",
+    is_final: true,
+    timestamp_ms: 1,
+    confidence: 1,
+  });
+  rejectTranscriptWrites = rejects;
+  const payload = { meetingId: "meeting-1", requestId: "save-1", saveTranscript: true };
+  await act(async () => {
+    await listeners.get("nexq:save_overlay_meeting")?.({ payload });
+    await vi.waitFor(() => expect(emitted).toHaveBeenCalledWith("nexq:overlay_meeting_saved", expect.objectContaining({
+      ...payload,
+      ...reply,
+    })));
+  });
+
+  expect(backendCalls).toHaveBeenCalledWith("append_transcript_segment", {
+    meetingId: "meeting-1",
+    segment: expect.stringContaining("Spoken after the launcher reloaded"),
+  });
+});
+
+it("ends the backend meeting after the launcher reloads and ignores stale stop requests", async () => {
+  mockWindows("launcher");
+  backendMeetingId = "meeting-1";
+  savedConfig = { firstRunCompleted: true };
+  render(<App />);
+  expect(useMeetingStore.getState().activeMeeting).toBeNull();
+  const stop = listeners.get("tray_stop_meeting")!;
+  emitted.mockImplementation(async (name, payload) => {
+    if (name === "nexq:save_overlay_meeting") {
+      await listeners.get("nexq:overlay_meeting_saved")?.({ payload: { ...(payload as object), notFound: true } });
+    }
+  });
+
+  await act(async () => {
+    await stop({ payload: { meetingId: "a-previous-meeting" } });
+  });
+  expect(backendCalls).not.toHaveBeenCalledWith("stop_capture", expect.anything());
+  await act(async () => {
+    await stop({ payload: { meetingId: "meeting-1" } });
+    await vi.waitFor(() => expect(emitted).toHaveBeenCalledWith("nexq:meeting_ended", {
+      meetingId: "meeting-1",
+      window: "launcher",
+    }));
+  });
+
+  expect(backendCalls).toHaveBeenCalledWith("get_active_meeting_id", {});
+  expect(backendCalls).toHaveBeenCalledWith("stop_capture", { keepRecording: false, expectedMeetingId: "meeting-1" });
+  expect(backendCalls).toHaveBeenCalledWith("end_meeting", { meetingId: "meeting-1" });
+  expect(emitted).toHaveBeenCalledWith("nexq:save_overlay_meeting", expect.objectContaining({ saveTranscript: true }));
+});
+
+it("keeps the backend meeting open for retry if the overlay's final transcript write failed", async () => {
+  mockWindows("launcher");
+  backendMeetingId = "meeting-1";
+  savedConfig = { firstRunCompleted: true };
+  render(<App />);
+  let saveReply: { message: string } | { speakerAliases: []; saveFailed: boolean } = { message: "transcript write failed" };
+  emitted.mockImplementation(async (name, payload) => {
+    if (name === "nexq:save_overlay_meeting") {
+      await listeners.get("nexq:overlay_meeting_saved")?.({ payload: { ...(payload as object), ...saveReply } });
+    }
+  });
+  const stop = () => listeners.get("tray_stop_meeting")?.({ payload: { meetingId: "meeting-1" } });
+  await act(async () => {
+    await stop();
+    await vi.waitFor(() => {
+      expect(emitted).toHaveBeenCalledWith("nexq:meeting_end_failed", { meetingId: "meeting-1", message: "transcript write failed" });
+      expect(useMeetingStore.getState().isEndingMeeting).toBe(false);
+    });
+  });
+  expect(backendCalls).not.toHaveBeenCalledWith("end_meeting", expect.anything());
+
+  saveReply = { speakerAliases: [], saveFailed: false };
+  await act(async () => {
+    await stop();
+    await vi.waitFor(() => expect(backendCalls).toHaveBeenCalledWith("end_meeting", { meetingId: "meeting-1" }));
+  });
+});
+
+it("keeps the tray's stop action after the launcher reloads during a meeting", async () => {
+  mockWindows("launcher");
+  backendMeetingId = "meeting-1";
+  savedConfig = { firstRunCompleted: true };
+  render(<App />);
+  await act(async () => {
+    await vi.waitFor(() => expect(backendCalls).toHaveBeenCalledWith("rebuild_tray_menu", { meetingActive: true }));
+  });
+});
+
+it("shows the exit instructions while archiving and replaces them if saving fails", async () => {
+  await launchOverlayOn("team_meeting");
+  await act(async () => {
+    await listeners.get("nexq:quit_saving_recording")?.({ payload: null });
+  });
+  expect(useToastStore.getState().toasts.find((toast) => !toast.leaving)).toMatchObject({
+    message: expect.stringContaining("NexQ will quit automatically"),
+    sticky: true,
+  });
+
+  await act(async () => {
+    await listeners.get("nexq:quit_failed")?.({ payload: null });
+  });
+  expect(useToastStore.getState().toasts.filter((toast) => !toast.leaving)).toEqual([
+    expect.objectContaining({ message: expect.stringContaining("Unsaved content may be lost."), type: "error" }),
+  ]);
+});
+
+it("dismisses the obsolete quit instructions when the backend clears its failed quit state", async () => {
+  await launchOverlayOn("team_meeting");
+  await act(async () => {
+    await listeners.get("nexq:quit_failed")?.({ payload: null });
+    await listeners.get("nexq:quit_reset")?.({ payload: null });
+  });
+  expect(useToastStore.getState().toasts.filter((toast) => !toast.leaving && toast.key === "quit")).toEqual([]);
 });
 
 describe("a capture side reconnecting mid-meeting", () => {

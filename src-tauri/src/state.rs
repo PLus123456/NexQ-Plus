@@ -1,9 +1,9 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::audio::AudioCaptureManager;
-use crate::commands::updater_commands::PendingUpdate;
+use crate::commands::updater_commands::{quit_pending, PendingUpdate};
 use crate::context::ContextManager;
 use crate::tray::TrayManager;
 use crate::credentials::CredentialManager;
@@ -115,13 +115,15 @@ pub struct AppState {
     pub pending_update: Arc<Mutex<Option<PendingUpdate>>>,
     /// Allows one update download at a time.
     pub update_download: tokio::sync::Mutex<()>,
-    /// Serializes meeting start, end, deletion, and update installation.
+    /// Serializes meeting start, end, deletion admission, and update installation.
     pub meeting_lifecycle: tokio::sync::Mutex<()>,
     /// True between `start_meeting` and `end_meeting`. Updates never install
     /// on quit while a meeting is active.
     pub meeting_active: Arc<AtomicBool>,
     /// Post-meeting recording pipelines still running (WAV → Opus + DB update).
     pub recording_jobs: Arc<AtomicUsize>,
+    /// History and recording deletions admitted under the lifecycle lock.
+    history_deletions: AtomicUsize,
     /// Serializes filesystem cleanup and archive writes. If both locks are
     /// needed, acquire this after meeting_lifecycle.
     pub recording_artifacts: Arc<tokio::sync::Mutex<()>>,
@@ -163,7 +165,30 @@ pub struct LiveMeeting {
     pub start_ms: i64,
 }
 
+pub(crate) struct HistoryDeletion<'a>(&'a AtomicUsize);
+
+impl Drop for HistoryDeletion<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl AppState {
+    pub(crate) fn has_pending_recording_work(&self) -> bool {
+        self.recording_jobs.load(Ordering::SeqCst) > 0
+            || self.history_deletions.load(Ordering::SeqCst) > 0
+    }
+
+    /// Register an admitted deletion before releasing the lifecycle lock,
+    /// so quit and update installation can wait while new meetings can start.
+    pub(crate) fn track_history_deletion(&self) -> Result<HistoryDeletion<'_>, String> {
+        if quit_pending() {
+            return Err("NexQ is already quitting".into());
+        }
+        self.history_deletions.fetch_add(1, Ordering::SeqCst);
+        Ok(HistoryDeletion(&self.history_deletions))
+    }
+
     pub fn new() -> Self {
         let claude_cli_config = Arc::new(RwLock::new(ClaudeCliConfig::default()));
         let claude_models = ModelCatalog::global();
@@ -204,6 +229,7 @@ impl AppState {
             meeting_lifecycle: tokio::sync::Mutex::new(()),
             meeting_active: Arc::new(AtomicBool::new(false)),
             recording_jobs: Arc::new(AtomicUsize::new(0)),
+            history_deletions: AtomicUsize::new(0),
             recording_artifacts: Arc::new(tokio::sync::Mutex::new(())),
             agent_sessions: Arc::new(AgentSessionManager::new(
                 Arc::new(ClaudeSpawner),

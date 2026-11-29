@@ -1,5 +1,5 @@
 import { useEffect, useCallback, useState } from "react";
-import { attachMeetingWindow, persistOverlayMeetingData, useMeetingStore } from "./stores/meetingStore";
+import { attachMeetingWindow, persistFinalMeetingTranscript, persistOverlayMeetingData, useMeetingStore } from "./stores/meetingStore";
 import { useConfigStore } from "./stores/configStore";
 import { useAIActionsStore, watchSavedActionConfigs } from "./stores/aiActionsStore";
 import { useSourcesStore } from "./stores/sourcesStore";
@@ -9,7 +9,7 @@ import { OverlayView } from "./overlay/OverlayView";
 import { SettingsOverlay } from "./settings/SettingsOverlay";
 import { FirstRunWizard } from "./components/wizard/FirstRunWizard";
 import { ToastContainer } from "./components/Toast";
-import { showToast } from "./stores/toastStore";
+import { showToast, useToastStore } from "./stores/toastStore";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { t as translate, useT } from "./i18n";
 import { initOnboarding } from "./stores/onboardingStore";
@@ -40,8 +40,8 @@ import { DemoBadge } from "./demo/DemoBadge";
 import { SCREENSHOT_EVENT, leaveSettingsForAsk } from "./lib/screenCapture";
 import { SHOW_MEETING_OVERLAY_EVENT, TOGGLE_OVERLAY_SETTINGS_EVENT, showLauncherWindow, showMeetingOverlay, showOverlayWindow, toggleWindowSettings } from "./lib/windows";
 import { createEventScope } from "./lib/eventScope";
-import { acknowledgeOverlaySave, MEETING_ENDED, MEETING_END_FAILED, MEETING_STARTED, MEETING_STOP_REQUEST, OVERLAY_PRESENT, OVERLAY_SAVE_REQUEST, type MeetingEndResult, type MeetingStarted, type OverlaySaveRequest } from "./lib/meetingWindowEvents";
-import { isQuitPending } from "./lib/ipc";
+import { acknowledgeOverlaySave, MEETING_ENDED, MEETING_END_FAILED, MEETING_STARTED, MEETING_STOP_REQUEST, OVERLAY_PRESENT, OVERLAY_SAVE_REQUEST, type MeetingEndResult, type MeetingStarted, type OverlayMeetingData, type OverlaySaveRequest } from "./lib/meetingWindowEvents";
+import { getActiveMeetingId, isQuitPending } from "./lib/ipc";
 import { copyFromTray, type TrayCopyKind } from "./lib/trayCopy";
 import { emitOverlayMeetingReady, onAudioCaptureStatus, onAudioCaptureStopped, onCaptureWarning, onOverlayMeetingReady, onStartDetectedMeeting, onStealthModeChanged } from "./lib/events";
 import { createCaptureStatusHandler } from "./lib/captureStatus";
@@ -144,7 +144,7 @@ function App() {
     const scope = createEventScope("Meeting overlay");
     let preparingMeetingId: string | undefined;
     let lastEndedId: string | undefined;
-    let saving: Promise<[string, string][]> | undefined;
+    let saving: Promise<OverlayMeetingData> | undefined;
     const broadcastHidden = (hidden: boolean) => {
       const store = useMeetingStore.getState();
       if (!store.activeMeeting || store.overlayHidden === hidden) return;
@@ -216,16 +216,21 @@ function App() {
       });
     });
     void scope.add<TauriEvent<OverlaySaveRequest>>((onEvent) => listen(OVERLAY_SAVE_REQUEST, onEvent), ({ payload }) => {
-      if (useMeetingStore.getState().activeMeeting?.id !== payload.meetingId) return;
+      if (useMeetingStore.getState().activeMeeting?.id !== payload.meetingId) {
+        void acknowledgeOverlaySave({ ...payload, notFound: true }).catch(() => {});
+        return;
+      }
       useMeetingStore.setState({ isEndingMeeting: true });
       if (!saving) {
         saving = persistOverlayMeetingData(payload.meetingId);
         void saving.finally(() => { saving = undefined; }).catch(() => {});
       }
-      void saving.then(
-        (speakerAliases) => ({ ...payload, speakerAliases }),
-        (error) => ({ ...payload, message: error instanceof Error ? error.message : String(error) }),
-      ).then((result) => {
+      void saving.then(async (data) => {
+        if (payload.saveTranscript) await persistFinalMeetingTranscript(payload.meetingId, data.speakerAliases);
+        return { ...payload, ...data };
+      }).catch((error) => ({
+        ...payload, message: error instanceof Error ? error.message : String(error),
+      })).then((result) => {
         if (scope.active()) return acknowledgeOverlaySave(result);
       }).catch(() => {});
     });
@@ -271,14 +276,17 @@ function App() {
       useMeetingStore.getState().setOverlayMeetingId(payload.meetingId);
     });
     void scope.add((onEvent) => listen("tray_start_meeting", onEvent, { target: windowLabel }), () => start());
-    void scope.add<TauriEvent<{ meetingId?: string } | null>>((onEvent) => listen(MEETING_STOP_REQUEST, onEvent, { target: windowLabel }), ({ payload }) => {
+    void scope.add<TauriEvent<{ meetingId?: string } | null>>((onEvent) => listen(MEETING_STOP_REQUEST, onEvent, { target: windowLabel }), async ({ payload }) => {
       const store = useMeetingStore.getState();
-      if (!store.activeMeeting || (payload?.meetingId && payload.meetingId !== store.activeMeeting.id)) return;
       if (store.isEndingMeeting) return;
-      void store.endMeetingFlow().catch((error) => {
+      try {
+        const meetingId = store.activeMeeting?.id ?? await getActiveMeetingId();
+        if (!scope.active() || !meetingId || (payload?.meetingId && payload.meetingId !== meetingId)) return;
+        await store.endMeetingFlow(meetingId);
+      } catch (error) {
         console.error("[App] Could not end the meeting:", error);
         showToast(error instanceof Error ? error.message : translate("onboarding:app.errors.endMeeting"), "error");
-      });
+      }
     });
     void scope.add<TauriEvent<WindowMeetingEndedEvent>>((onEvent) => listen(MEETING_ENDED, onEvent), ({ payload }) => {
       if (payload.window !== "launcher" || useMeetingStore.getState().activeMeeting) return;
@@ -339,8 +347,14 @@ function App() {
   useEffect(() => {
     if (!windowLabel) return;
     const scope = createEventScope("App");
+    void scope.add((onEvent) => listen("nexq:quit_saving_recording", onEvent), () => {
+      useToastStore.getState().setStickyToast("quit", translate("onboarding:app.quitSavingRecording"), "info");
+    });
     void scope.add((onEvent) => listen("nexq:quit_failed", onEvent), () => {
-      showToast(translate("onboarding:app.errors.endMeeting"), "error");
+      useToastStore.getState().setStickyToast("quit", translate("onboarding:app.quitFailed"), "error");
+    });
+    void scope.add((onEvent) => listen("nexq:quit_reset", onEvent), () => {
+      useToastStore.getState().dismissByKey("quit");
     });
     void scope.add(onCaptureWarning, (message) => showToast(message, "warning"));
     const captureStatus = createCaptureStatusHandler();

@@ -126,12 +126,13 @@ pub async fn delete_recording(
     meeting_id: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    {
+    let _deletion = {
         let _lifecycle = state.meeting_lifecycle.lock().await;
         if super::meeting_commands::active_meeting_id(&state)?.as_deref() == Some(meeting_id.as_str()) {
             return Err("Cannot delete a recording for the active meeting".to_string());
         }
-    }
+        state.track_history_deletion()?
+    };
     let _artifacts = state.recording_artifacts.lock().await;
     let db = state
         .database

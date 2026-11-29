@@ -4,6 +4,7 @@ import { useConfigStore } from "../stores/configStore";
 import { useStreamStore } from "../stores/streamStore";
 import { useRagStore } from "../stores/ragStore";
 import {
+  getActiveMeetingId,
   setTrayState,
   setMeetingStartTime,
   rebuildTrayMenu,
@@ -79,12 +80,20 @@ export function useTraySync(enabled: boolean) {
   useEffect(() => {
     if (!enabled) return;
     const delay = initialized.current ? 0 : 1000;
+    let cancelled = false;
     const timer = setTimeout(() => {
-      rebuildTrayMenu(isRecording).catch((e) =>
+      // A reloaded launcher can lose its in-memory meeting while capture is still running.
+      void (async () => {
+        const active = isRecording || !!(await getActiveMeetingId());
+        if (!cancelled) await rebuildTrayMenu(active);
+      })().catch((e) =>
         console.warn("[useTraySync] Failed to rebuild tray menu:", e)
       );
     }, delay);
 
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [enabled, isRecording, recentMeetings]);
 }

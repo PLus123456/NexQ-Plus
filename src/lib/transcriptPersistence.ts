@@ -2,8 +2,9 @@ import type { TranscriptSegment } from "./types";
 import { saveSegmentsWithRetry, unsavedTranscriptError } from "./endMeetingSave";
 
 /**
- * The launcher owns transcript writes. Its periodic checkpoint and final
- * flush share signatures and a queue scoped to the meeting being saved.
+ * The launcher writes periodic checkpoints and usually flushes the final
+ * transcript. After a launcher reload, the overlay can flush its copy.
+ * Signatures and the write queue stay scoped to the meeting being saved.
  */
 interface MeetingTranscriptPersistence {
   signatures: Map<string, string>;

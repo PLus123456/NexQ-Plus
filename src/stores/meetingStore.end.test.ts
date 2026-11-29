@@ -3,6 +3,7 @@ import type { TranscriptSegment } from "../lib/types";
 
 const invoke = vi.hoisted(() => vi.fn(async (_cmd: string, _args?: Record<string, unknown>): Promise<unknown> => undefined));
 const browserStop = vi.hoisted(() => vi.fn(async () => {}));
+const flushMeetingAiHistory = vi.hoisted(() => vi.fn(async (_meetingId: string) => {}));
 const events = vi.hoisted(() => ({
   emit: vi.fn(async (_name: string, _payload: unknown) => {}),
   listeners: new Map<string, (event: { payload: unknown }) => void>(),
@@ -17,8 +18,11 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 vi.mock("@tauri-apps/api/webviewWindow", () => ({ getCurrentWebviewWindow: () => ({ label: "launcher" }) }));
 vi.mock("../lib/webSpeechLifecycle", () => ({ stopWebSpeechRecognition: browserStop }));
+vi.mock("../hooks/useCallLogCapture", () => ({ discardMeetingAiHistory: () => {}, flushMeetingAiHistory }));
 
 import { attachMeetingWindow, useMeetingStore } from "./meetingStore";
+import { useBookmarkStore } from "./bookmarkStore";
+import { useToastStore } from "./toastStore";
 import { useTranscriptStore } from "./transcriptStore";
 import { resetSavedSegments } from "../lib/transcriptPersistence";
 
@@ -33,10 +37,13 @@ const saved = () => invoke.mock.calls.filter(([cmd]) => cmd === "append_transcri
 
 beforeEach(() => {
   resetSavedSegments();
+  useBookmarkStore.getState().clearBookmarks();
+  useToastStore.setState({ toasts: [] });
   useTranscriptStore.setState({ segments: [line("before stop")] });
   useMeetingStore.setState({ activeMeeting: { id: "m1" } as never, isRecording: true, isEndingMeeting: false, overlayMeetingId: "m1", lastPersistedIndex: 0 });
   invoke.mockReset().mockImplementation(async (cmd) => cmd === "list_meetings" ? "[]" : undefined);
   browserStop.mockReset().mockResolvedValue(undefined);
+  flushMeetingAiHistory.mockReset().mockResolvedValue(undefined);
   events.emit.mockClear();
   events.listeners.clear();
 });
@@ -105,5 +112,80 @@ describe("meeting end drains speech before saving", () => {
     } finally {
       detach();
     }
+  });
+
+  it("saves launcher data immediately if the overlay no longer has the meeting", async () => {
+    const detach = attachMeetingWindow();
+    try {
+      useBookmarkStore.getState().addBookmark(42, "Save locally");
+      const ending = useMeetingStore.getState().endMeetingFlow();
+      const saveRequest = () => events.emit.mock.calls.find(([name]) => name === "nexq:save_overlay_meeting");
+      await vi.waitFor(() => expect(saveRequest()).toBeDefined());
+      const request = saveRequest()![1] as { meetingId: string; requestId: string };
+      events.listeners.get("nexq:overlay_meeting_saved")!({ payload: { ...request, notFound: true } });
+      await ending;
+
+      expect(invoke).toHaveBeenCalledWith("save_meeting_bookmarks", expect.objectContaining({ meetingId: "m1" }));
+      expect(invoke).toHaveBeenCalledWith("end_meeting", { meetingId: "m1" });
+    } finally {
+      detach();
+    }
+  });
+
+  it("keeps the overlay's saved details when it has reloaded before an end retry", async () => {
+    const detach = attachMeetingWindow();
+    let failTranscriptWrite = true;
+    invoke.mockImplementation(async (command) => {
+      if (command === "append_transcript_segment" && failTranscriptWrite) throw new Error("transcript write failed");
+      if (command === "list_meetings") return "[]";
+    });
+    useTranscriptStore.setState({ segments: [{ ...line("speech"), speaker_id: "speaker_1" }] });
+    useBookmarkStore.getState().addBookmark(42, "Launcher copy");
+    const replyToSave = async (attempt: number, reply: object) => {
+      const request = () => events.emit.mock.calls.filter(([name]) => name === "nexq:save_overlay_meeting")[attempt]?.[1];
+      await vi.waitFor(() => expect(request()).toBeDefined());
+      events.listeners.get("nexq:overlay_meeting_saved")!({ payload: { ...(request() as object), ...reply } });
+    };
+
+    try {
+      const ending = useMeetingStore.getState().endMeetingFlow();
+      await replyToSave(0, { speakerAliases: [["speaker_1", "speaker_2"]] });
+      await expect(ending).rejects.toThrow(/transcript/i);
+      expect(invoke).not.toHaveBeenCalledWith("end_meeting", expect.anything());
+
+      failTranscriptWrite = false;
+      const retry = useMeetingStore.getState().endMeetingFlow();
+      await replyToSave(1, { notFound: true });
+      await retry;
+
+      expect(invoke).not.toHaveBeenCalledWith("save_meeting_bookmarks", expect.anything());
+      const appended = invoke.mock.calls.filter(([name]) => name === "append_transcript_segment").pop();
+      expect(JSON.parse(String(appended?.[1]?.segment))).toMatchObject({ speaker_id: "speaker_2" });
+      expect(invoke).toHaveBeenCalledWith("end_meeting", { meetingId: "m1" });
+    } finally {
+      detach();
+    }
+  });
+
+  it("finishes the meeting and warns when saving a bookmark fails", async () => {
+    useBookmarkStore.getState().addBookmark(42, "Save locally");
+    invoke.mockImplementation(async (command) => {
+      if (command === "save_meeting_bookmarks") throw new Error("bookmark write failed");
+      if (command === "list_meetings") return "[]";
+    });
+    await useMeetingStore.getState().endMeetingFlow();
+
+    expect(saved()).toEqual(["before stop"]);
+    expect(invoke).toHaveBeenCalledWith("end_meeting", { meetingId: "m1" });
+    expect(useToastStore.getState().toasts).toContainEqual(expect.objectContaining({ type: "warning" }));
+  });
+
+  it("finishes the meeting and warns when flushing AI history fails", async () => {
+    flushMeetingAiHistory.mockRejectedValueOnce(new Error("AI history write failed"));
+    await useMeetingStore.getState().endMeetingFlow();
+
+    expect(saved()).toEqual(["before stop"]);
+    expect(invoke).toHaveBeenCalledWith("end_meeting", { meetingId: "m1" });
+    expect(useToastStore.getState().toasts).toContainEqual(expect.objectContaining({ type: "warning" }));
   });
 });

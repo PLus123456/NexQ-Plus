@@ -79,6 +79,14 @@ export async function flushMeetingAiHistory(meetingId: string): Promise<void> {
   await writePendingHistory(meetingId);
 }
 
+/** Release unsaved history once the meeting has been closed. */
+export function discardMeetingAiHistory(meetingId: string): void {
+  pendingHistory.delete(meetingId);
+  for (const [requestId, answer] of activeAnswers) {
+    if (answer.meetingId === meetingId) activeAnswers.delete(requestId);
+  }
+}
+
 export function useCallLogCapture(persistHistory = true) {
   const [ready, setReady] = useState(false);
   useEffect(() => {

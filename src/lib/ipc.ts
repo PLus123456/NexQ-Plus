@@ -422,6 +422,10 @@ export async function endMeeting(meetingId: string): Promise<void> {
   return invoke("end_meeting", { meetingId });
 }
 
+export async function getActiveMeetingId(): Promise<string | null> {
+  return invoke("get_active_meeting_id");
+}
+
 export async function listMeetings(
   limit?: number,
   offset?: number

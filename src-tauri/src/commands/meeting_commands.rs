@@ -467,7 +467,11 @@ pub async fn start_meeting(
     )
     .await
     .map_err(|_| "A meeting or update is already in progress".to_string())?;
-    if super::updater_commands::quit_pending() || state.meeting_active.load(Ordering::SeqCst) {
+    let meeting_active = state.meeting_active.load(Ordering::SeqCst);
+    if !meeting_active {
+        super::updater_commands::reset_failed_quit(&app);
+    }
+    if meeting_active || super::updater_commands::quit_pending() {
         return Err("A meeting is already active or NexQ is quitting".into());
     }
     let db = state
@@ -524,6 +528,11 @@ pub async fn start_meeting(
 }
 
 #[command]
+pub fn get_active_meeting_id(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    active_meeting_id(&state)
+}
+
+#[command]
 pub async fn end_meeting(
     meeting_id: String,
     state: State<'_, AppState>,
@@ -537,6 +546,44 @@ pub async fn end_meeting(
         super::audio_commands::stop_capture(app.clone(), Some(false), Some(meeting_id.clone())).await?;
     }
 
+    persist_ended_meeting(meeting_id, ending_live, true, &state, &app)
+}
+
+/// A repeated quit has a short budget for device shutdown. Even if the
+/// device stalls, preserve the meeting end time and any WAV already finalized.
+pub(super) async fn force_end_active_meeting(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let _lifecycle = state.meeting_lifecycle.lock().await;
+    let Some(meeting_id) = active_meeting_id(&state)? else {
+        return Ok(());
+    };
+
+    // Let an already-started blocking device operation keep its serialization
+    // guard if we hit the deadline. A stop that hasn't started checks this ID.
+    let stop = tokio::spawn(super::audio_commands::stop_capture(
+        app.clone(),
+        Some(false),
+        Some(meeting_id.clone()),
+    ));
+    match tokio::time::timeout(std::time::Duration::from_secs(2), stop).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(error))) => log::warn!("Forced quit audio stop failed: {error}"),
+        Ok(Err(error)) => log::warn!("Forced quit audio stop task failed: {error}"),
+        Err(_) => log::warn!("Forced quit audio stop timed out"),
+    }
+
+    persist_ended_meeting(meeting_id, true, false, &state, app)
+}
+
+/// Commit a meeting's end while holding `meeting_lifecycle`. Capture is
+/// stopped separately so an audio failure on forced quit still permits saving.
+fn persist_ended_meeting(
+    meeting_id: String,
+    ending_live: bool,
+    archive_recording: bool,
+    state: &AppState,
+    app: &AppHandle,
+) -> Result<(), String> {
     let db_arc = state
         .database
         .as_ref()
@@ -614,38 +661,40 @@ pub async fn end_meeting(
     // The WAV already belongs to the meeting and can play even if compressing fails.
     if let (Some(recording), Some(recording_offset_ms)) = (pending, recording_offset_ms) {
         state.pending_recordings.lock().map_err(|_| "Pending recording lock poisoned")?.remove(&meeting_id);
-        log::info!(
-            "Spawning post-meeting pipeline for meeting {} (offset={}ms)",
-            meeting_id,
-            recording_offset_ms
-        );
+        if archive_recording {
+            log::info!(
+                "Spawning post-meeting pipeline for meeting {} (offset={}ms)",
+                meeting_id,
+                recording_offset_ms
+            );
 
-        // Spawn the pipeline — don't await, return the IPC response immediately.
-        // Counted so an update restart can wait for it (install_update_now).
-        let jobs = state.recording_jobs.clone();
-        struct ArchiveJob(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-        impl Drop for ArchiveJob {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::SeqCst);
+            // Spawn the pipeline — don't await, return the IPC response immediately.
+            // Counted so an update restart can wait for it (install_update_now).
+            let jobs = state.recording_jobs.clone();
+            struct ArchiveJob(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+            impl Drop for ArchiveJob {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
             }
+            jobs.fetch_add(1, Ordering::SeqCst);
+            let job = ArchiveJob(jobs);
+            let archive_app = app.clone();
+            let archive_meeting_id = meeting_id.clone();
+            let recording_artifacts = state.recording_artifacts.clone();
+            tokio::spawn(async move {
+                let _job = job;
+                let _artifacts = recording_artifacts.lock().await;
+                crate::audio::process_recording(
+                    recording.wav_path,
+                    archive_meeting_id,
+                    recording_offset_ms,
+                    db_arc,
+                    archive_app,
+                )
+                .await;
+            });
         }
-        jobs.fetch_add(1, Ordering::SeqCst);
-        let job = ArchiveJob(jobs);
-        let archive_app = app.clone();
-        let archive_meeting_id = meeting_id.clone();
-        let recording_artifacts = state.recording_artifacts.clone();
-        tokio::spawn(async move {
-            let _job = job;
-            let _artifacts = recording_artifacts.lock().await;
-            crate::audio::process_recording(
-                recording.wav_path,
-                archive_meeting_id,
-                recording_offset_ms,
-                db_arc,
-                archive_app,
-            )
-            .await;
-        });
     } else {
         log::info!(
             "Meeting {} ended with no pending recording (recording not enabled or already consumed)",
@@ -663,8 +712,8 @@ pub async fn end_meeting(
             log::warn!("Couldn't unlock captions at meeting end: {error}");
         }
     }
-    clear_meeting_caches(&app, &state, None);
-    close_scope_in_background(&state, SessionScope::Live(meeting_id));
+    clear_meeting_caches(app, state, None);
+    close_scope_in_background(state, SessionScope::Live(meeting_id));
     *state.live_meeting.lock().map_err(|_| "Live meeting lock poisoned".to_string())? = None;
     // Publish idle only after the archive work has been counted and handed off.
     state.meeting_active.store(false, Ordering::SeqCst);
@@ -727,12 +776,13 @@ async fn delete_meeting_inner(
     meeting_id: &str,
     state: &AppState,
 ) -> Result<MeetingDeletion, String> {
-    {
+    let _deletion = {
         let _lifecycle = state.meeting_lifecycle.lock().await;
         if active_meeting_id(state)?.as_deref() == Some(meeting_id) {
             return Err("Cannot delete the active meeting".to_string());
         }
-    }
+        state.track_history_deletion()?
+    };
     let _artifacts = state.recording_artifacts.lock().await;
 
     let db = state
@@ -816,9 +866,9 @@ async fn delete_meeting_history_inner(
     state: &AppState,
 ) -> Result<MeetingHistoryDeletion, String> {
     // A later start creates a fresh ID, outside the confirmed deletion snapshot.
-    let active_id = {
+    let (active_id, _deletion) = {
         let _lifecycle = state.meeting_lifecycle.lock().await;
-        active_meeting_id(state)?
+        (active_meeting_id(state)?, state.track_history_deletion()?)
     };
     let _artifacts = state.recording_artifacts.lock().await;
     let db = state.database.as_ref().ok_or("Database not initialized")?;
@@ -1218,6 +1268,9 @@ mod tests {
 
         assert!(futures::poll!(&mut deletion).is_pending());
         assert!(state.meeting_lifecycle.try_lock().is_ok());
+        assert!(state.has_pending_recording_work());
+        drop(deletion);
+        assert!(!state.has_pending_recording_work());
     }
 
     #[tokio::test]
@@ -1228,6 +1281,9 @@ mod tests {
 
         assert!(futures::poll!(&mut deletion).is_pending());
         assert!(state.meeting_lifecycle.try_lock().is_ok());
+        assert!(state.has_pending_recording_work());
+        drop(deletion);
+        assert!(!state.has_pending_recording_work());
     }
 
     #[tokio::test]
@@ -1245,12 +1301,14 @@ mod tests {
         ));
 
         assert!(futures::poll!(&mut deletion).is_pending());
+        assert!(state.has_pending_recording_work());
         {
             let db = db.try_lock().unwrap();
             assert!(meetings::get_meeting(db.connection(), &first).is_err());
             assert!(meetings::get_meeting(db.connection(), &second).is_ok());
         }
         let outcome = deletion.await.unwrap();
+        assert!(!state.has_pending_recording_work());
         drop(state);
         drop(db);
         std::fs::remove_dir_all(directory).unwrap();

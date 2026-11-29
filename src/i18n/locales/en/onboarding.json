@@ -1,6 +1,8 @@
 {
   "app": {
     "starting": "Starting {{appName}}...",
+    "quitSavingRecording": "Saving the recording. NexQ will quit automatically when it finishes. Choose Quit again to exit immediately.",
+    "quitFailed": "Couldn't finish saving. Choose Quit again to exit immediately. Unsaved content may be lost.",
     "errors": {
       "app": "{{appName}} encountered an error",
       "overlay": "Failed to load overlay",
@@ -16,7 +18,8 @@
     "endTimeout": "The meeting did not finish closing in time.",
     "noSpeakerSeparation": "Local STT doesn't support speaker separation — all speech labeled as Room.",
     "captureFailed": "Audio capture failed: {{detail}}",
-    "endFailed": "The meeting could not be closed in the database. It is still open — press End again."
+    "endFailed": "The meeting could not be closed in the database. It is still open — press End again.",
+    "detailsSaveFailed": "The meeting ended, but some meeting details could not be saved."
   },
   "wizard": {
     "title": "Setup",

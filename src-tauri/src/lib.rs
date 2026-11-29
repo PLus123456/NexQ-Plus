@@ -5,6 +5,8 @@ pub mod credentials;
 pub mod db;
 pub mod intelligence;
 pub mod logging;
+#[cfg(target_os = "macos")]
+mod macos_quit;
 pub mod rag;
 pub mod sources;
 pub mod llm;
@@ -307,6 +309,8 @@ pub fn run() {
             ));
 
             app.manage(app_state);
+            #[cfg(target_os = "macos")]
+            macos_quit::install(app.handle());
             intelligence::llm_question::listen_to_transcripts(app.handle());
 
             // -- Auto-detect the first Ollama model when the default has none --
@@ -568,6 +572,7 @@ pub fn run() {
             credential_commands::has_api_key,
             // == COMMANDS: meetings ==
             meeting_commands::start_meeting,
+            meeting_commands::get_active_meeting_id,
             meeting_commands::end_meeting,
             meeting_commands::retry_sources_session,
             meeting_commands::list_meetings,
@@ -718,7 +723,7 @@ pub fn run() {
                 let meeting_active = app.state::<AppState>().meeting_active.load(std::sync::atomic::Ordering::SeqCst);
                 log::info!("Exit requested (code {code:?}, meeting active: {meeting_active})");
                 if *code != Some(tauri::RESTART_EXIT_CODE) {
-                    updater_commands::on_exit_requested(app, api, code.unwrap_or(0));
+                    updater_commands::on_exit_requested(app, api, *code);
                 }
             }
             // Close Claude CLI sessions (each gets 2 s, in parallel). If the

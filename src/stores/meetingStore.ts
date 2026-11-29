@@ -2,7 +2,7 @@ import { create } from "zustand";
 import { emit } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type { AppView, Meeting, MeetingSummary, AudioMode, AIScenario, WindowMeetingEndedEvent } from "../lib/types";
-import { endMeetingInLauncher, MEETING_ENDED, MEETING_END_FAILED, saveMeetingInOverlay, startOverlayMeeting, WINDOW_READY_TIMEOUT_MS } from "../lib/meetingWindowEvents";
+import { endMeetingInLauncher, MEETING_ENDED, MEETING_END_FAILED, saveMeetingInOverlay, startOverlayMeeting, WINDOW_READY_TIMEOUT_MS, type OverlayMeetingData } from "../lib/meetingWindowEvents";
 import { captureParties, skipYouStt } from "../lib/audioMode";
 import {
   startMeeting as ipcStartMeeting,
@@ -11,6 +11,8 @@ import {
   startCapture,
   startCapturePerParty,
   stopCapture,
+  setMeetingStartTime as setTrayMeetingStartTime,
+  setTrayState,
 } from "../lib/ipc";
 import { selectRecordingEnabled, useConfigStore } from "./configStore";
 import { useCallLogStore } from "./callLogStore";
@@ -84,7 +86,7 @@ interface MeetingState {
 
   // Async flows
   startMeetingFlow: (title?: string, audioMode?: AudioMode, scenario?: AIScenario) => Promise<void>;
-  endMeetingFlow: () => Promise<void>;
+  endMeetingFlow: (expectedMeetingId?: string) => Promise<void>;
   loadRecentMeetings: () => Promise<void>;
 
   // Timer management
@@ -95,6 +97,7 @@ interface MeetingState {
 let startMeetingRun: Promise<void> | undefined;
 let endMeetingRun: Promise<void> | undefined;
 let meetingWindowAttached = false;
+let confirmedOverlaySave: { meetingId: string; data: OverlayMeetingData } | undefined;
 
 export function attachMeetingWindow(): () => void {
   meetingWindowAttached = true;
@@ -211,7 +214,7 @@ export const useMeetingStore = create<MeetingState>((set, get) => ({
 
   startMeetingFlow: (title, audioMode, scenario) => {
     if (startMeetingRun) return startMeetingRun;
-    if (get().activeMeeting || currentWindowLabel() === "overlay") return Promise.resolve();
+    if (get().activeMeeting || get().isEndingMeeting || currentWindowLabel() === "overlay") return Promise.resolve();
     const run = (async () => {
       // Resolve mode and scenario (fall back to current state if not provided)
       const resolvedMode: AudioMode = audioMode ?? get().audioMode;
@@ -249,6 +252,7 @@ export const useMeetingStore = create<MeetingState>((set, get) => ({
 
       // 1. Create meeting record in SQLite
       const meeting = await ipcStartMeeting(title);
+      confirmedOverlaySave = undefined;
 
       // 1b. Store mode/scenario in state and persist to DB
       set({ audioMode: resolvedMode, aiScenario: resolvedScenario });
@@ -338,16 +342,16 @@ export const useMeetingStore = create<MeetingState>((set, get) => ({
     return run;
   },
 
-  endMeetingFlow: () => {
-    if (endMeetingRun) return endMeetingRun;
-    const meeting = get().activeMeeting;
-    if (!meeting) return Promise.resolve();
-
+  endMeetingFlow: (expectedMeetingId) => {
     const windowLabel = currentWindowLabel();
+    const localId = get().activeMeeting?.id;
+    const meetingId = localId ?? (windowLabel === "launcher" ? expectedMeetingId : undefined);
+    if (!meetingId || (expectedMeetingId && expectedMeetingId !== meetingId)) return Promise.resolve();
+    if (endMeetingRun) return endMeetingRun;
     const run = (async () => {
       set({ isEndingMeeting: true });
       if (windowLabel === "overlay") {
-        await endMeetingInLauncher(meeting.id);
+        await endMeetingInLauncher(meetingId);
         return;
       }
 
@@ -355,53 +359,62 @@ export const useMeetingStore = create<MeetingState>((set, get) => ({
         await startMeetingRun;
         const { stopWebSpeechRecognition } = await import("../lib/webSpeechLifecycle");
         const [nativeStop, browserStop] = await Promise.allSettled([
-          stopCapture(false, meeting.id),
+          stopCapture(false, meetingId),
           stopWebSpeechRecognition(),
         ]);
         if (nativeStop.status === "rejected") throw nativeStop.reason;
         if (browserStop.status === "rejected") throw browserStop.reason;
 
-        let speakerAliases = new Map<string, string>();
-        if (meetingWindowAttached && get().overlayMeetingId === meeting.id) {
-          speakerAliases = await saveMeetingInOverlay(meeting.id);
-        } else {
-          speakerAliases = new Map(await persistOverlayMeetingData(meeting.id));
+        const launcherHasMeeting = get().activeMeeting?.id === meetingId;
+        if (meetingWindowAttached && (!launcherHasMeeting || get().overlayMeetingId === meetingId)) {
+          // A surviving overlay can save its transcript if the launcher was reloaded.
+          const overlayData = await saveMeetingInOverlay(meetingId, !launcherHasMeeting);
+          if (overlayData) confirmedOverlaySave = { meetingId, data: overlayData };
+          else get().setOverlayMeetingId(null);
         }
+        // A retry after the overlay reloads must keep any details it already saved.
+        const data = confirmedOverlaySave?.meetingId === meetingId
+          ? confirmedOverlaySave.data
+          : await persistOverlayMeetingData(meetingId);
 
-        const segments = useTranscriptStore.getState().segments.map((segment) => {
-          const speaker = speakerAliases.get(segment.speaker_id ?? "");
-          return speaker ? { ...segment, speaker_id: speaker } : segment;
-        });
-        const { flushMeetingTranscript } = await import("../lib/transcriptPersistence");
-        await flushMeetingTranscript(
-          meeting.id,
-          segments,
-          get().lastPersistedIndex,
-          { all: true },
-        );
+        if (launcherHasMeeting) await persistFinalMeetingTranscript(meetingId, data.speakerAliases);
 
         const { cancelGeneration } = await import("../lib/ipc");
         await cancelGeneration().catch(() => {});
-        const { flushMeetingAiHistory } = await import("../hooks/useCallLogCapture");
-        await flushMeetingAiHistory(meeting.id);
-        await ipcEndMeeting(meeting.id);
+        const { discardMeetingAiHistory, flushMeetingAiHistory } = await import("../hooks/useCallLogCapture");
+        const aiHistorySaved = await flushMeetingAiHistory(meetingId).then(() => true, (error) => {
+          console.warn("[meetingStore] Could not save AI meeting history:", error);
+          return false;
+        });
+        await ipcEndMeeting(meetingId);
+        confirmedOverlaySave = undefined;
 
-        get().clearEndedMeeting(meeting.id);
-        const payload: WindowMeetingEndedEvent = { meetingId: meeting.id, window: windowLabel || "launcher" };
+        if (!aiHistorySaved) discardMeetingAiHistory(meetingId);
+        if (data.saveFailed || !aiHistorySaved) {
+          showToast(t("onboarding:meetingFlow.detailsSaveFailed"), "warning");
+        }
+
+        const cleared = get().clearEndedMeeting(meetingId);
+        const payload: WindowMeetingEndedEvent = { meetingId, window: windowLabel || "launcher" };
         await emit(MEETING_ENDED, payload).catch((error) => {
           console.warn("[meetingStore] Could not notify the other window:", error);
         });
+        if (!cleared) {
+          // The tray sync hook normally reacts to clearing the launcher's meeting state.
+          await Promise.allSettled([setTrayMeetingStartTime(false), setTrayState("idle")]);
+        }
         await get().loadRecentMeetings();
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        await emit(MEETING_END_FAILED, { meetingId: meeting.id, message }).catch(() => {});
+        await emit(MEETING_END_FAILED, { meetingId, message }).catch(() => {});
         throw error;
       }
     })();
     endMeetingRun = run;
     void run.finally(() => {
       endMeetingRun = undefined;
-      if (get().activeMeeting?.id === meeting.id) set({ isEndingMeeting: false });
+      const activeId = get().activeMeeting?.id;
+      if (!activeId || activeId === meetingId) set({ isEndingMeeting: false });
     }).catch(() => {});
     return run;
   },
@@ -440,14 +453,28 @@ export const useMeetingStore = create<MeetingState>((set, get) => ({
   },
 }));
 
+/** Flush the final lines this window still holds for the meeting. */
+export async function persistFinalMeetingTranscript(meetingId: string, aliases: [string, string][]): Promise<void> {
+  const { flushMeetingTranscript } = await import("../lib/transcriptPersistence");
+  const state = useMeetingStore.getState();
+  if (state.activeMeeting?.id !== meetingId) return;
+  const speakerAliases = new Map(aliases);
+  const segments = useTranscriptStore.getState().segments.map((segment) => {
+    const speaker = speakerAliases.get(segment.speaker_id ?? "");
+    return speaker ? { ...segment, speaker_id: speaker } : segment;
+  });
+  await flushMeetingTranscript(meetingId, segments, state.lastPersistedIndex, { all: true });
+}
+
 /** Saves the data owned by the meeting view and returns its speaker merges. */
-export async function persistOverlayMeetingData(meetingId: string): Promise<[string, string][]> {
+export async function persistOverlayMeetingData(meetingId: string): Promise<OverlayMeetingData> {
+  if (useMeetingStore.getState().activeMeeting?.id !== meetingId) return { speakerAliases: [], saveFailed: false };
   const [
     { useSpeakerStore }, { useBookmarkStore }, { useActionItemStore }, { useTopicSectionStore }, ipc,
   ] = await Promise.all([
     import("./speakerStore"), import("./bookmarkStore"), import("./actionItemStore"), import("./topicSectionStore"), import("../lib/ipc"),
   ]);
-  if (useMeetingStore.getState().activeMeeting?.id !== meetingId) return [];
+  if (useMeetingStore.getState().activeMeeting?.id !== meetingId) return { speakerAliases: [], saveFailed: false };
   const speakerState = useSpeakerStore.getState();
   const speakerAliases = [...speakerState.speakerAliases];
   const speakers = [...speakerState.getAllSpeakers(), ...speakerState.getRemoteSpeakers()].map((speaker) => ({
@@ -470,9 +497,9 @@ export async function persistOverlayMeetingData(meetingId: string): Promise<[str
     items.length && ipc.saveMeetingActionItems(meetingId, JSON.stringify(items)),
     sections.length && ipc.saveMeetingTopicSections(meetingId, JSON.stringify(sections)),
   ]);
-  const failed = saved.find((result) => result.status === "rejected");
-  if (failed) throw failed.reason;
-  return speakerAliases;
+  const failures = saved.filter((result) => result.status === "rejected");
+  if (failures.length > 0) console.warn("[meetingStore] Could not save all meeting details:", failures);
+  return { speakerAliases, saveFailed: failures.length > 0 };
 }
 
 /**

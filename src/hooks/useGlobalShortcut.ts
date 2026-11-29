@@ -9,10 +9,9 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { emit } from "@tauri-apps/api/event";
 import { useMeetingStore } from "../stores/meetingStore";
 import { useAIActionsStore } from "../stores/aiActionsStore";
-import { isQuitPending } from "../lib/ipc";
+import { getActiveMeetingId, isQuitPending } from "../lib/ipc";
 import { runYourAction } from "../lib/autoAnswer";
 import { isOverlayVisible, meetingShortcutAction, showLauncherWindow, showMeetingOverlay, switchShortcutTarget, TOGGLE_OVERLAY_SETTINGS_EVENT, toggleWindowSettings } from "../lib/windows";
-import { endMeetingFromThisWindow } from "./useUpdater";
 import { showToast } from "../stores/toastStore";
 import { useConfigStore } from "../stores/configStore";
 import { formatShortcut, normalizeAccelerator, reservedShortcutAction, screenCaptureSupported } from "../lib/shortcutLabel";
@@ -20,15 +19,17 @@ import { providerReadsImages } from "../lib/imageAttachments";
 import { captureScreenIntoAsk } from "../lib/screenCapture";
 import { t } from "../i18n";
 
-/** Ctrl+M: end the running meeting (in every window that holds it) or start one. */
+/** Ctrl+M: end the running meeting, including after the launcher reloads, or start one. */
 async function toggleMeetingFromShortcut(): Promise<void> {
   const store = useMeetingStore.getState();
-  const quitPending = store.activeMeeting ? false : await isQuitPending().catch(() => false);
-  switch (meetingShortcutAction(!!store.activeMeeting, quitPending)) {
+  const meetingId = store.activeMeeting?.id ?? await getActiveMeetingId().catch(() => null);
+  const quitPending = meetingId ? false : await isQuitPending().catch(() => false);
+  switch (meetingShortcutAction(!!meetingId, quitPending)) {
     case "end":
-      if (!(await endMeetingFromThisWindow())) {
+      await store.endMeetingFlow(meetingId ?? undefined).catch((error) => {
+        console.error("[Shortcuts] Could not end the meeting:", error);
         showToast(t("misc:shortcuts.meetingNotSaved"), "error");
-      }
+      });
       break;
     case "start":
       await store.startMeetingFlow();

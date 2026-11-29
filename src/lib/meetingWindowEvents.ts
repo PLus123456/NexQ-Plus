@@ -16,8 +16,9 @@ export const MEETING_END_TIMEOUT_MS = 120_000;
 
 export type MeetingStarted = { meeting: Meeting; audioMode: AudioMode; aiScenario: AIScenario };
 export type MeetingEndResult = { meetingId: string; message?: string };
-export type OverlaySaveRequest = { meetingId: string; requestId: string };
-type OverlaySaveResult = OverlaySaveRequest & { message?: string; speakerAliases?: [string, string][] };
+export type OverlaySaveRequest = { meetingId: string; requestId: string; saveTranscript?: boolean };
+export type OverlayMeetingData = { speakerAliases: [string, string][]; saveFailed: boolean };
+type OverlaySaveResult = OverlaySaveRequest & Partial<OverlayMeetingData> & { message?: string; notFound?: boolean };
 
 export async function startOverlayMeeting(payload: MeetingStarted, waitForOverlay: boolean): Promise<boolean> {
   if (!waitForOverlay) {
@@ -47,8 +48,8 @@ export function acknowledgeOverlaySave(result: OverlaySaveResult): Promise<void>
   return emit(OVERLAY_SAVED, result);
 }
 
-export async function saveMeetingInOverlay(meetingId: string): Promise<Map<string, string>> {
-  const request = { meetingId, requestId: crypto.randomUUID() };
+export async function saveMeetingInOverlay(meetingId: string, saveTranscript: boolean): Promise<OverlayMeetingData | null> {
+  const request: OverlaySaveRequest = { meetingId, requestId: crypto.randomUUID(), ...(saveTranscript ? { saveTranscript } : {}) };
   let finish!: (result: OverlaySaveResult) => void;
   const done = new Promise<OverlaySaveResult>((resolve) => { finish = resolve; });
   const unlisten = await listen<OverlaySaveResult>(OVERLAY_SAVED, ({ payload }) => {
@@ -57,8 +58,11 @@ export async function saveMeetingInOverlay(meetingId: string): Promise<Map<strin
   const timer = setTimeout(() => finish({ ...request, message: t("onboarding:meetingFlow.overlaySaveTimeout") }), OVERLAY_SAVE_TIMEOUT_MS);
   try {
     const result = await Promise.race([done, emit(OVERLAY_SAVE_REQUEST, request).then(() => done)]);
-    if (result.message) throw new Error(result.message);
-    return new Map(result.speakerAliases);
+    if (result.message !== undefined) throw new Error(result.message);
+    return result.notFound ? null : {
+      speakerAliases: result.speakerAliases ?? [],
+      saveFailed: result.saveFailed ?? false,
+    };
   } finally {
     clearTimeout(timer);
     unlisten();
