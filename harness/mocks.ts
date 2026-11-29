@@ -1,9 +1,9 @@
 // A stand-in for the Tauri backend, so the real React UI runs in a plain
 // browser. main.tsx installs it BEFORE it loads any app module: several of
-// them talk to Tauri as soon as they are imported. This file imports nothing
-// from the app.
+// them talk to Tauri as soon as they are imported.
 
 import { mockConvertFileSrc, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import { mockMeetingAudioConfigMutation } from "../src/test/mockMeetingAudioConfig";
 
 type Args = Record<string, unknown>;
 /** Answers one `invoke(command, args)`; may return a promise. */
@@ -58,6 +58,14 @@ function installStorePlugin() {
   onCommand("plugin:store|length", (a) => storeOf(a).size);
   for (const cmd of ["clear", "reset"]) onCommand(`plugin:store|${cmd}`, (a) => (storeOf(a).clear(), null));
   for (const cmd of ["save", "reload"]) onCommand(`plugin:store|${cmd}`, () => null);
+  onCommand("mutate_meeting_audio_config", (args) => {
+    const rid = storeId("config.json");
+    const store = storeOf({ rid });
+    return mockMeetingAudioConfigMutation(store, args, (key, value) => {
+      store.set(key, value);
+      storeChanged({ rid, key, value }, true);
+    });
+  });
 }
 
 // ── windows ─────────────────────────────────────────────────────────────────

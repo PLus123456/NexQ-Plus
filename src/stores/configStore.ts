@@ -9,6 +9,7 @@ import type {
   STTProviderType,
   HotkeyConfig,
   MeetingAudioConfig,
+  MeetingAudioConfigMutation,
   ContextStrategy,
   WhisperDualPassConfig,
   DeepgramConfig,
@@ -273,6 +274,8 @@ type ConfigListMutation =
 
 const listWrites = new Map<ConfigListKey, Promise<void>>();
 const listChanges = new Map<ConfigListKey, number>();
+let meetingAudioWrite: Promise<MeetingAudioConfig | null | undefined> | undefined;
+let meetingAudioRead = 0;
 let watchingConfig = false;
 
 const SYNCED_CONFIG_KEYS = [
@@ -315,6 +318,43 @@ function persistListEdit(key: ConfigListKey, mutation: ConfigListMutation): Prom
     listWrites.delete(key);
     await refreshSavedList(key);
   }).catch((error) => console.error(`[configStore] Failed to read "${key}":`, error));
+  return write;
+}
+
+function meetingAudioState(config: MeetingAudioConfig) {
+  return {
+    meetingAudioConfig: config,
+    micDeviceId: config.you.device_id || null,
+    systemDeviceId: config.them.device_id || null,
+    recordingEnabled: config.recording_enabled,
+  };
+}
+
+async function refreshSavedMeetingAudioConfig(): Promise<void> {
+  if (meetingAudioWrite) return;
+  const read = ++meetingAudioRead;
+  const store = await getStore();
+  const config = await store.get<MeetingAudioConfig>("meetingAudioConfig");
+  const legacy = config ? undefined : await store.get<boolean>("recordingEnabled");
+  if (meetingAudioWrite || meetingAudioRead !== read) return;
+  if (config) useConfigStore.setState(meetingAudioState(config));
+  else if (legacy != null) useConfigStore.setState({ recordingEnabled: legacy });
+}
+
+function persistMeetingAudioEdit(mutation: MeetingAudioConfigMutation): Promise<MeetingAudioConfig | null | undefined> {
+  const write = (meetingAudioWrite ?? Promise.resolve()).then(() =>
+    invoke<MeetingAudioConfig | null>("mutate_meeting_audio_config", { mutation }),
+  ).catch((error) => {
+    console.error("[configStore] Failed to update meeting audio settings:", error);
+    return undefined;
+  });
+  meetingAudioWrite = write;
+  // Keep this window's optimistic state until its queued edits reach the store.
+  void write.then(async (saved) => {
+    if (meetingAudioWrite !== write) return;
+    meetingAudioWrite = undefined;
+    if (saved !== undefined) await refreshSavedMeetingAudioConfig();
+  }).catch((error) => console.error("[configStore] Failed to refresh meeting audio settings:", error));
   return write;
 }
 
@@ -822,26 +862,17 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
   setRecordingEnabled: (enabled) => {
     const current = get().meetingAudioConfig;
     if (current) {
-      const config = { ...current, recording_enabled: enabled };
-      set({ meetingAudioConfig: config, recordingEnabled: enabled });
-      persistValue("meetingAudioConfig", config);
+      set({ meetingAudioConfig: { ...current, recording_enabled: enabled }, recordingEnabled: enabled });
     } else {
       set({ recordingEnabled: enabled });
     }
-    persistValue("recordingEnabled", enabled);
+    void persistMeetingAudioEdit({ type: "recording", enabled });
   },
   setMeetingAudioConfig: (config) => {
-    // Keep legacy fields in sync for backward compatibility
-    set({
-      meetingAudioConfig: config,
-      micDeviceId: config.you.device_id || null,
-      systemDeviceId: config.them.device_id || null,
-      recordingEnabled: config.recording_enabled,
-    });
-    persistValue("meetingAudioConfig", config);
-    persistValue("micDeviceId", config.you.device_id || null);
-    persistValue("systemDeviceId", config.them.device_id || null);
-    persistValue("recordingEnabled", config.recording_enabled);
+    const previous = get().meetingAudioConfig;
+    const next = previous ? { ...config, recording_enabled: previous.recording_enabled } : config;
+    set(meetingAudioState(next));
+    void persistMeetingAudioEdit({ type: "edit", previous, config: next });
   },
   saveCustomPreset: (name) => {
     const state = useConfigStore.getState();
@@ -879,8 +910,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
         changed = true;
       }
       if (changed) {
-        set({ meetingAudioConfig: cfg });
-        persistValue("meetingAudioConfig", cfg);
+        get().setMeetingAudioConfig(cfg);
       }
     }
   },
@@ -914,8 +944,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
         changed = true;
       }
       if (changed) {
-        set({ meetingAudioConfig: cfg });
-        persistValue("meetingAudioConfig", cfg);
+        get().setMeetingAudioConfig(cfg);
         import("../stores/devLogStore").then(({ useDevLogStore }) => {
           useDevLogStore.getState().addEntry(
             "info", "config",
@@ -1242,8 +1271,6 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
       const customLlmAuthType = await store.get<CustomLlmAuthType>("customLlmAuthType");
       const micDeviceId = await store.get<string | null>("micDeviceId");
       const systemDeviceId = await store.get<string | null>("systemDeviceId");
-      const recordingEnabled = await store.get<boolean>("recordingEnabled");
-      const meetingAudioConfig = await store.get<MeetingAudioConfig>("meetingAudioConfig");
       const customPresets = await store.get<MeetingAudioConfig[]>("customPresets");
       const autoTrigger = await store.get<boolean>("autoTrigger");
       const autoSummary = await store.get<boolean>("autoSummary");
@@ -1337,6 +1364,9 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
       // idempotent). Per-party config and languages, Windows Speech only on
       // Windows, one exclusive engine at a time. Whisper.cpp is a live engine
       // and is no longer switched away. See lib/stt/migrations.ts.
+      await meetingAudioWrite;
+      const recordingEnabled = await store.get<boolean>("recordingEnabled");
+      const meetingAudioConfig = await store.get<MeetingAudioConfig>("meetingAudioConfig");
       let resolvedMeetingConfig = meetingAudioConfig ?? null;
       let resolvedSttProvider = sttProvider;
       if (!alreadyLoaded) {
@@ -1351,9 +1381,25 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
         });
         resolvedMeetingConfig = migrated.meetingAudioConfig;
         resolvedSttProvider = migrated.sttProvider;
-        if (migrated.changed.meetingAudioConfig) await store.set("meetingAudioConfig", resolvedMeetingConfig);
         if (migrated.changed.sttProvider) await store.set("sttProvider", resolvedSttProvider);
         if (migrated.notes.length > 0) console.log(`[configStore] STT migration: ${migrated.notes.join("; ")}`);
+      }
+
+      if (resolvedMeetingConfig) {
+        // Fill in a local engine's active model for configs saved without one.
+        const amp = activeModelPerEngine ?? {};
+        for (const party of ["you", "them"] as const) {
+          const p: MeetingAudioConfig[typeof party] = resolvedMeetingConfig[party];
+          const modelId = LOCAL_MODEL_ENGINES.includes(p.stt_provider) && !p.local_model_id
+            ? localModelIdOnSwitch(p.stt_provider, amp, activeWhisperModel ?? null)
+            : undefined;
+          if (modelId) resolvedMeetingConfig = { ...resolvedMeetingConfig, [party]: { ...p, local_model_id: modelId } };
+        }
+        if (resolvedMeetingConfig !== meetingAudioConfig) {
+          resolvedMeetingConfig = await persistMeetingAudioEdit({
+            type: "edit", previous: meetingAudioConfig ?? null, config: resolvedMeetingConfig, migration: true,
+          }) ?? resolvedMeetingConfig;
+        }
       }
 
       set((state) => ({
@@ -1375,12 +1421,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
         ...(micDeviceId !== undefined && { micDeviceId }),
         ...(systemDeviceId !== undefined && { systemDeviceId }),
         ...(recordingEnabled != null && { recordingEnabled }),
-        ...(resolvedMeetingConfig != null && {
-          meetingAudioConfig: resolvedMeetingConfig,
-          micDeviceId: resolvedMeetingConfig.you.device_id || null,
-          systemDeviceId: resolvedMeetingConfig.them.device_id || null,
-          recordingEnabled: resolvedMeetingConfig.recording_enabled,
-        }),
+        ...(resolvedMeetingConfig != null && meetingAudioState(resolvedMeetingConfig)),
         ...(customPresets != null && { customPresets }),
         ...(autoTrigger != null && { autoTrigger }),
         ...(autoSummary != null && { autoSummary }),
@@ -1446,26 +1487,6 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
         meetingDetection,
       }));
 
-      // Post-load: ensure local providers have a local_model_id so footer/backend use the right model
-      if (resolvedMeetingConfig) {
-        const amp = activeModelPerEngine ?? {};
-        let needsPersist = false;
-        for (const party of ["you", "them"] as const) {
-          const p = resolvedMeetingConfig[party];
-          const modelId = LOCAL_MODEL_ENGINES.includes(p.stt_provider) && !p.local_model_id
-            ? localModelIdOnSwitch(p.stt_provider, amp, activeWhisperModel ?? null)
-            : undefined;
-          if (modelId) {
-            resolvedMeetingConfig[party] = { ...p, local_model_id: modelId };
-            needsPersist = true;
-          }
-        }
-        if (needsPersist) {
-          set({ meetingAudioConfig: resolvedMeetingConfig });
-          persistValue("meetingAudioConfig", resolvedMeetingConfig);
-        }
-      }
-
       // Set up cross-window sync: when another window changes the store,
       // update this window's Zustand state automatically.
       if (!watchingConfig) {
@@ -1480,8 +1501,12 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
             if (val !== undefined) set({ [key]: val });
           });
         }
-        void store.onKeyChange<boolean>("recordingEnabled", (val) => {
-          if (val != null && !get().meetingAudioConfig) set({ recordingEnabled: val });
+        void store.onKeyChange("recordingEnabled", () => {
+          if (!get().meetingAudioConfig) {
+            void refreshSavedMeetingAudioConfig().catch((error) =>
+              console.error("[configStore] Failed to refresh meeting audio settings:", error),
+            );
+          }
         });
         for (const key of CONFIG_LIST_KEYS) {
           void store.onKeyChange<ConfigState[typeof key]>(key, (val) => {
@@ -1494,14 +1519,14 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
         void store.onKeyChange<Partial<GroqConfig>>("groqConfig", (val) => {
           if (val != null) set({ groqConfig: withDefaults(DEFAULT_GROQ_CONFIG, val) });
         });
-        store.onKeyChange<MeetingAudioConfig>("meetingAudioConfig", (val) => {
-          if (val != null) set({
-            meetingAudioConfig: val,
-            micDeviceId: val.you.device_id || null,
-            systemDeviceId: val.them.device_id || null,
-            recordingEnabled: val.recording_enabled,
-          });
-        });
+        void store.onKeyChange("meetingAudioConfig", () => {
+          // A delayed notification can describe an old value. Read the shared store.
+          void refreshSavedMeetingAudioConfig().catch((error) =>
+            console.error("[configStore] Failed to refresh meeting audio settings:", error),
+          );
+        }).then(refreshSavedMeetingAudioConfig).catch((error) =>
+          console.error("[configStore] Failed to follow meeting audio settings:", error),
+        );
         void store.onKeyChange<Partial<DeepgramConfig>>("deepgramConfig", (val) => {
           if (val != null) set({ deepgramConfig: withDefaults(DEFAULT_DEEPGRAM_CONFIG, val) });
         });

@@ -6,19 +6,27 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultMeetingAudioConfig } from "../lib/stt/migrations";
 import type { MeetingAudioConfig } from "../lib/types";
+import { mockMeetingAudioConfigMutation } from "../test/mockMeetingAudioConfig";
 
 const saved = vi.hoisted(() => new Map<string, unknown>());
 const keyListeners = vi.hoisted(() => [] as Array<{ key: string; cb: (v: unknown) => void }>);
+const delayedAudioEvents = vi.hoisted(() => ({ paused: false, values: [] as unknown[] }));
 const invoke = vi.hoisted(() => vi.fn(async (_cmd: string, _args?: unknown): Promise<unknown> => null));
+
+function writeSetting(key: string, value: unknown) {
+  saved.set(key, structuredClone(value));
+  // Like the Rust side: every window (the writer included) hears the change.
+  if (key === "meetingAudioConfig" && delayedAudioEvents.paused) {
+    delayedAudioEvents.values.push(structuredClone(value));
+    return;
+  }
+  for (const l of keyListeners) if (l.key === key) l.cb(structuredClone(value));
+}
 
 vi.mock("@tauri-apps/plugin-store", () => ({
   load: async () => ({
     get: async (key: string) => saved.get(key),
-    set: async (key: string, value: unknown) => {
-      saved.set(key, value);
-      // Like the Rust side: every window (the writer included) hears the change.
-      for (const l of keyListeners) if (l.key === key) l.cb(structuredClone(value));
-    },
+    set: async (key: string, value: unknown) => writeSetting(key, value),
     onKeyChange: async (key: string, cb: (v: unknown) => void) => {
       keyListeners.push({ key, cb });
       return () => {};
@@ -26,7 +34,11 @@ vi.mock("@tauri-apps/plugin-store", () => ({
   }),
 }));
 
-vi.mock("@tauri-apps/api/core", () => ({ invoke: (cmd: string, args?: unknown) => invoke(cmd, args) }));
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: async (cmd: string, args?: unknown) => cmd === "mutate_meeting_audio_config"
+    ? mockMeetingAudioConfigMutation(saved, args, writeSetting)
+    : invoke(cmd, args),
+}));
 
 /** A window: a fresh module graph (own Zustand store) that has loaded its config. */
 async function openWindow() {
@@ -186,6 +198,8 @@ describe("configStore: meeting recording across windows", () => {
   });
 
   afterEach(() => {
+    delayedAudioEvents.paused = false;
+    delayedAudioEvents.values.length = 0;
     vi.restoreAllMocks();
   });
 
@@ -224,6 +238,40 @@ describe("configStore: meeting recording across windows", () => {
     for (const { key, cb } of keyListeners) if (key === "recordingEnabled") cb(false);
 
     expect(launcher.getState().recordingEnabled).toBe(true);
+  });
+
+  it.each(["language", "recording"])("keeps both changes when %s is saved before the other window hears about it", async (first) => {
+    saved.set("meetingAudioConfig", defaultMeetingAudioConfig("macos", "en-US"));
+    const launcher = await openWindow();
+    const overlay = await openWindow();
+    delayedAudioEvents.paused = true;
+    const stored = () => saved.get("meetingAudioConfig") as MeetingAudioConfig;
+    const changeLanguage = () => {
+      const config = overlay.getState().meetingAudioConfig as MeetingAudioConfig;
+      overlay.getState().setMeetingAudioConfig({ ...config, them: { ...config.them, language: "zh-CN" } });
+    };
+    const enableRecording = () => launcher.getState().setRecordingEnabled(true);
+    if (first === "language") {
+      changeLanguage();
+      await vi.waitFor(() => expect(stored().them.language).toBe("zh-CN"));
+      expect(launcher.getState().meetingAudioConfig?.them.language).toBe("en-US");
+      enableRecording();
+      await vi.waitFor(() => expect(stored().recording_enabled).toBe(true));
+    } else {
+      enableRecording();
+      await vi.waitFor(() => expect(stored().recording_enabled).toBe(true));
+      expect(overlay.getState().recordingEnabled).toBe(false);
+      changeLanguage();
+      await vi.waitFor(() => expect(stored().them.language).toBe("zh-CN"));
+    }
+
+    expect(stored()).toMatchObject({ recording_enabled: true, them: { language: "zh-CN" } });
+    for (const value of delayedAudioEvents.values.slice().reverse()) {
+      for (const { key, cb } of keyListeners) if (key === "meetingAudioConfig") cb(structuredClone(value));
+    }
+    for (const window of [launcher, overlay]) {
+      await vi.waitFor(() => expect(window.getState().meetingAudioConfig).toEqual(stored()));
+    }
   });
 });
 

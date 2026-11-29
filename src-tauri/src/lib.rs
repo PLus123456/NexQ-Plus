@@ -604,6 +604,7 @@ pub fn run() {
             settings_commands::get_config,
             settings_commands::set_config,
             settings_commands::mutate_config_list,
+            settings_commands::mutate_meeting_audio_config,
             // == COMMANDS: models ==
             model_commands::list_local_stt_engines,
             model_commands::download_local_stt_model,

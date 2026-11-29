@@ -32,11 +32,13 @@ function populate(): void {
   });
 
   // 2. Set config via setState (NOT individual setters that call persistValue)
+  const { meetingAudioConfig } = useConfigStore.getState();
   useConfigStore.setState({
     sttProvider: 'deepgram',
     llmProvider: 'openai',
     llmModel: 'gpt-4o',
     recordingEnabled: true,
+    ...(meetingAudioConfig && { meetingAudioConfig: { ...meetingAudioConfig, recording_enabled: true } }),
     autoTrigger: true,
     autoSummary: true,
     contextWindowSeconds: 120,

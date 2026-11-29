@@ -226,8 +226,7 @@ export function MeetingAudioSettings() {
   );
 
   async function handleRecordingToggle(enabled: boolean) {
-    const newConfig = { ...config, recording_enabled: enabled };
-    setMeetingAudioConfig(newConfig);
+    useConfigStore.getState().setRecordingEnabled(enabled);
     try {
       await setRecordingEnabled(enabled, useMeetingStore.getState().activeMeeting?.id);
       showToast(

@@ -5,18 +5,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MeetingAudioConfig } from "../lib/types";
 import { DEFAULT_SONIOX_CONFIG } from "../lib/stt/types";
+import { mockMeetingAudioConfigMutation } from "../test/mockMeetingAudioConfig";
 
 const saved = vi.hoisted(() => new Map<string, unknown>());
 const keyListeners = vi.hoisted(() => [] as Array<{ key: string; cb: (v: unknown) => void }>);
 const invoke = vi.hoisted(() => vi.fn(async (_cmd: string, _args?: unknown): Promise<unknown> => null));
 
+function writeSetting(key: string, value: unknown) {
+  saved.set(key, structuredClone(value));
+  for (const l of keyListeners) if (l.key === key) l.cb(structuredClone(value));
+}
+
 vi.mock("@tauri-apps/plugin-store", () => ({
   load: async () => ({
     get: async (key: string) => structuredClone(saved.get(key)),
-    set: async (key: string, value: unknown) => {
-      saved.set(key, structuredClone(value));
-      for (const l of keyListeners) if (l.key === key) l.cb(structuredClone(value));
-    },
+    set: async (key: string, value: unknown) => writeSetting(key, value),
     onKeyChange: async (key: string, cb: (v: unknown) => void) => {
       keyListeners.push({ key, cb });
       return () => {};
@@ -24,7 +27,11 @@ vi.mock("@tauri-apps/plugin-store", () => ({
   }),
 }));
 
-vi.mock("@tauri-apps/api/core", () => ({ invoke: (cmd: string, args?: unknown) => invoke(cmd, args) }));
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: async (cmd: string, args?: unknown) => cmd === "mutate_meeting_audio_config"
+    ? mockMeetingAudioConfigMutation(saved, args, writeSetting)
+    : invoke(cmd, args),
+}));
 
 /** A window: a fresh module graph (own Zustand store) that has loaded its config. */
 async function openWindow() {
