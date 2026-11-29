@@ -4,6 +4,13 @@ What changed in each NexQ Plus release. The update dialog reads this file;
 `npm run release:plus` adds an entry. Upstream NexQ's own history is in
 CHANGELOG.md.
 
+## [2.41.5](https://github.com/PLus123456/NexQ-Plus/compare/plus-v2.41.4...plus-v2.41.5) (2026-11-29)
+
+### Bug Fixes
+
+* **ci:** preserve release script line endings on Windows
+* address November 27 audit findings
+
 ## [2.41.4](https://github.com/PLus123456/NexQ-Plus/compare/plus-v2.41.3...plus-v2.41.4) (2026-11-23)
 
 ### Features
