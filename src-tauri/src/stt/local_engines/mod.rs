@@ -137,22 +137,57 @@ impl Drop for DownloadJob {
 struct StagingDir(PathBuf);
 
 impl StagingDir {
+    const PREFIX: &'static str = ".download-";
+
     fn create(engine_dir: &Path) -> Result<Self, String> {
-        let dir = engine_dir.join(format!(".download-{}", uuid::Uuid::new_v4()));
+        let dir = engine_dir.join(format!("{}{}", Self::PREFIX, uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir)
             .map_err(|e| format!("Failed to create model staging directory: {e}"))?;
         Ok(Self(dir))
+    }
+
+    fn clean_up_interrupted_downloads(models_dir: &Path) {
+        for engine in get_engines() {
+            let engine_dir = models_dir.join(engine.engine);
+            if !std::fs::symlink_metadata(&engine_dir).is_ok_and(|meta| meta.is_dir()) {
+                continue;
+            }
+            let entries = match std::fs::read_dir(&engine_dir) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    log::warn!(
+                        "Could not scan model directory {}: {e}",
+                        engine_dir.display()
+                    );
+                    continue;
+                }
+            };
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .as_encoded_bytes()
+                    .starts_with(Self::PREFIX.as_bytes())
+                    && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                {
+                    Self::remove(&entry.path());
+                }
+            }
+        }
+    }
+
+    fn remove(dir: &Path) {
+        if let Err(e) = std::fs::remove_dir_all(dir) {
+            log::warn!(
+                "Could not clean up model staging directory {}: {e}",
+                dir.display()
+            );
+        }
     }
 }
 
 impl Drop for StagingDir {
     fn drop(&mut self) {
-        if let Err(e) = std::fs::remove_dir_all(&self.0) {
-            log::warn!(
-                "Could not clean up model staging directory {}: {e}",
-                self.0.display()
-            );
-        }
+        Self::remove(&self.0);
     }
 }
 
@@ -271,6 +306,9 @@ impl ModelManager {
     pub fn new(models_dir: PathBuf) -> Self {
         if let Err(e) = std::fs::create_dir_all(&models_dir) {
             log::error!("Failed to create models directory: {e}");
+        } else {
+            // The app is single-instance and the manager has not started any jobs.
+            StagingDir::clean_up_interrupted_downloads(&models_dir);
         }
         Self {
             models_dir,
@@ -433,6 +471,28 @@ pub struct EngineWithStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_removes_interrupted_downloads_and_keeps_installed_models() {
+        let dir = std::env::temp_dir().join(format!("nexq-model-test-{}", uuid::Uuid::new_v4()));
+        let def = get_model("sherpa_onnx", "sense-voice-small").unwrap();
+        let engine_dir = dir.join(def.engine);
+        let model = engine_dir.join(def.filename);
+        let stage = engine_dir.join(format!(".download-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("model.tar.bz2"), [0]).unwrap();
+        std::fs::create_dir(&model).unwrap();
+        std::fs::write(model.join("tokens.txt"), "hello 0").unwrap();
+        std::fs::write(model.join("model.onnx"), [1]).unwrap();
+
+        let manager = ModelManager::new(dir.clone());
+        let stale_download_exists = stage.exists();
+        let installed_model = manager.get_model_path(def.engine, def.model_id);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert!(!stale_download_exists);
+        assert_eq!(installed_model, Some(model));
+    }
 
     #[test]
     fn partial_archive_directory_is_not_a_downloaded_model() {
