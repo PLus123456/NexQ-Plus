@@ -126,9 +126,11 @@ pub async fn delete_recording(
     meeting_id: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let _lifecycle = state.meeting_lifecycle.lock().await;
-    if super::meeting_commands::active_meeting_id(&state)?.as_deref() == Some(meeting_id.as_str()) {
-        return Err("Cannot delete a recording for the active meeting".to_string());
+    {
+        let _lifecycle = state.meeting_lifecycle.lock().await;
+        if super::meeting_commands::active_meeting_id(&state)?.as_deref() == Some(meeting_id.as_str()) {
+            return Err("Cannot delete a recording for the active meeting".to_string());
+        }
     }
     let _artifacts = state.recording_artifacts.lock().await;
     let db = state
@@ -151,13 +153,21 @@ pub(crate) fn complete_recording_file_deletion(
     conn: &rusqlite::Connection,
     meeting_id: &str,
 ) -> Result<(), String> {
+    let directory = crate::paths::recordings_dir().ok();
+    complete_recording_file_deletion_in_directory(conn, meeting_id, directory.as_deref())
+}
+
+fn complete_recording_file_deletion_in_directory(
+    conn: &rusqlite::Connection,
+    meeting_id: &str,
+    directory: Option<&Path>,
+) -> Result<(), String> {
     use crate::db::meetings::{confirm_recording_file_deletion, pending_recording_file_deletion};
 
     if let Some((recording, waveform)) = pending_recording_file_deletion(conn, meeting_id)
         .map_err(|error| error.to_string())?
     {
-        remove_recording_files(meeting_id, recording.as_deref(), waveform.as_deref())
-            .map_err(|error| error.to_string())?;
+        remove_recording_files(conn, meeting_id, recording.as_deref(), waveform.as_deref(), directory)?;
         confirm_recording_file_deletion(conn, meeting_id).map_err(|error| error.to_string())?;
     }
     Ok(())
@@ -178,43 +188,59 @@ pub(crate) fn recover_recording_file_deletions(conn: &rusqlite::Connection) {
 }
 
 fn remove_recording_files(
+    conn: &rusqlite::Connection,
     meeting_id: &str,
     recording_path: Option<&str>,
     waveform_path: Option<&str>,
-) -> std::io::Result<()> {
-    let primary = recording_path.filter(|path| !path.is_empty()).map(std::path::Path::new);
-    if let Some(waveform) = waveform_path.filter(|path| !path.is_empty()).map(std::path::Path::new) {
+    directory: Option<&Path>,
+) -> Result<(), String> {
+    let primary = recording_path.filter(|path| !path.is_empty()).map(Path::new);
+    if let Some(waveform) = waveform_path.filter(|path| !path.is_empty()).map(Path::new) {
         if Some(waveform) != primary {
-            remove_recording_file(waveform)?;
+            remove_recording_file(conn, waveform)?;
         }
     }
 
     // Interrupted processing on earlier versions may leave files before their
     // paths make it into SQLite. Capture always names these files by meeting UUID.
-    if let (Ok(id), Ok(directory)) = (uuid::Uuid::parse_str(meeting_id), crate::paths::recordings_dir()) {
+    if let (Ok(id), Some(directory)) = (uuid::Uuid::parse_str(meeting_id), directory) {
         for extension in ["waveform.json", "wav", "ogg"] {
             let path = directory.join(format!("{id}.{extension}"));
             if Some(path.as_path()) != primary {
-                remove_recording_file(&path)?;
+                remove_recording_file(conn, &path)?;
             }
         }
     }
 
     // Keep the playable recording if cleaning up a sidecar fails.
     if let Some(path) = primary {
-        remove_recording_file(path)?;
+        remove_recording_file(conn, path)?;
     }
     Ok(())
 }
 
-fn remove_recording_file(path: &std::path::Path) -> std::io::Result<()> {
+fn remove_recording_file(conn: &rusqlite::Connection, path: &Path) -> Result<(), String> {
+    if matches!(fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(());
+    }
+
+    // Older versions could attach this meeting's recording to a different row.
+    let mut statement = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM meetings WHERE recording_path = ?1 OR waveform_path = ?1)",
+        )
+        .map_err(|error| error.to_string())?;
+    let referenced: bool = statement
+        .query_row([path.to_string_lossy().as_ref()], |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    if referenced {
+        return Ok(());
+    }
+
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(std::io::Error::new(
-            error.kind(),
-            format!("Failed to delete {}: {error}", path.display()),
-        )),
+        Err(error) => Err(format!("Failed to delete {}: {error}", path.display())),
     }
 }
 
@@ -222,6 +248,48 @@ fn remove_recording_file(path: &std::path::Path) -> std::io::Result<()> {
 mod file_cleanup_tests {
     use super::*;
     use crate::db::{meetings, migrations};
+
+    #[test]
+    fn uuid_cleanup_preserves_files_linked_to_another_meeting() {
+        let directory = std::env::temp_dir().join(format!("nexq-delete-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&directory).unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        migrations::run(&conn).unwrap();
+        let older = meetings::create_meeting(&conn, "Older meeting").unwrap();
+        let newer = meetings::create_meeting(&conn, "Newer meeting").unwrap();
+        let recording = directory.join(format!("{}.ogg", older.id));
+        let waveform = directory.join(format!("{}.waveform.json", older.id));
+        let unlinked = directory.join(format!("{}.wav", older.id));
+        for path in [&recording, &waveform, &unlinked] {
+            fs::write(path, "test file").unwrap();
+        }
+        meetings::update_meeting_recording(
+            &conn,
+            &newer.id,
+            recording.to_str().unwrap(),
+            9,
+            waveform.to_str(),
+            0,
+        ).unwrap();
+
+        meetings::delete_meeting(&conn, &older.id).unwrap();
+        complete_recording_file_deletion_in_directory(&conn, &older.id, Some(&directory)).unwrap();
+        let kept_recording = recording.exists();
+        let kept_waveform = waveform.exists();
+        let removed_unlinked = !unlinked.exists();
+
+        meetings::delete_recording(&conn, &newer.id).unwrap();
+        complete_recording_file_deletion_in_directory(&conn, &newer.id, Some(&directory)).unwrap();
+        let removed_recording = !recording.exists();
+        let removed_waveform = !waveform.exists();
+        fs::remove_dir_all(&directory).unwrap();
+
+        assert!(kept_recording);
+        assert!(kept_waveform);
+        assert!(removed_unlinked);
+        assert!(removed_recording);
+        assert!(removed_waveform);
+    }
 
     #[test]
     fn a_valid_audio_file_plays_without_waveform_or_other_metadata() {

@@ -461,8 +461,12 @@ pub async fn start_meeting(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<String, String> {
-    let _lifecycle = state.meeting_lifecycle.try_lock()
-        .map_err(|_| "A meeting or update is already in progress".to_string())?;
+    let _lifecycle = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        state.meeting_lifecycle.lock(),
+    )
+    .await
+    .map_err(|_| "A meeting or update is already in progress".to_string())?;
     if super::updater_commands::quit_pending() || state.meeting_active.load(Ordering::SeqCst) {
         return Err("A meeting is already active or NexQ is quitting".into());
     }
@@ -716,9 +720,18 @@ pub async fn delete_meeting(
     meeting_id: String,
     state: State<'_, AppState>,
 ) -> Result<MeetingDeletion, String> {
-    let _lifecycle = state.meeting_lifecycle.lock().await;
-    if active_meeting_id(&state)?.as_deref() == Some(meeting_id.as_str()) {
-        return Err("Cannot delete the active meeting".to_string());
+    delete_meeting_inner(&meeting_id, &state).await
+}
+
+async fn delete_meeting_inner(
+    meeting_id: &str,
+    state: &AppState,
+) -> Result<MeetingDeletion, String> {
+    {
+        let _lifecycle = state.meeting_lifecycle.lock().await;
+        if active_meeting_id(state)?.as_deref() == Some(meeting_id) {
+            return Err("Cannot delete the active meeting".to_string());
+        }
     }
     let _artifacts = state.recording_artifacts.lock().await;
 
@@ -731,7 +744,7 @@ pub async fn delete_meeting(
         .lock()
         .map_err(|e| format!("Failed to lock database: {}", e))?;
 
-    delete_history_meeting(db.connection(), &meeting_id)
+    delete_history_meeting(db.connection(), meeting_id)
         .map_err(|e| format!("Failed to delete meeting: {e}"))
 }
 
@@ -795,11 +808,20 @@ pub async fn delete_meeting_history(
     meeting_ids: Vec<String>,
     state: State<'_, AppState>,
 ) -> Result<MeetingHistoryDeletion, String> {
-    let _lifecycle = state.meeting_lifecycle.lock().await;
-    let active_id = active_meeting_id(&state)?;
+    delete_meeting_history_inner(meeting_ids, &state).await
+}
+
+async fn delete_meeting_history_inner(
+    meeting_ids: Vec<String>,
+    state: &AppState,
+) -> Result<MeetingHistoryDeletion, String> {
+    // A later start creates a fresh ID, outside the confirmed deletion snapshot.
+    let active_id = {
+        let _lifecycle = state.meeting_lifecycle.lock().await;
+        active_meeting_id(state)?
+    };
     let _artifacts = state.recording_artifacts.lock().await;
     let db = state.database.as_ref().ok_or("Database not initialized")?;
-    let db = db.lock().map_err(|e| format!("Failed to lock database: {e}"))?;
     let mut result = MeetingHistoryDeletion {
         deleted_ids: Vec::new(),
         failed: 0,
@@ -810,7 +832,11 @@ pub async fn delete_meeting_history(
             result.failed += 1;
             continue;
         }
-        match delete_history_meeting(db.connection(), &id) {
+        let deletion = {
+            let db = db.lock().map_err(|e| format!("Failed to lock database: {e}"))?;
+            delete_history_meeting(db.connection(), &id)
+        };
+        match deletion {
             Ok(deletion) => {
                 result.deleted_ids.push(id);
                 result.cleanup_pending += usize::from(deletion.cleanup_pending);
@@ -821,6 +847,8 @@ pub async fn delete_meeting_history(
                 log::warn!("Failed to delete meeting {id}: {error}");
             }
         }
+        // Let other tasks use the database between deletions.
+        tokio::task::yield_now().await;
     }
     Ok(result)
 }
@@ -1181,6 +1209,54 @@ pub async fn rename_speaker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn deleting_a_past_meeting_leaves_start_available_while_archiving() {
+        let state = AppState::new();
+        let _archive = state.recording_artifacts.lock().await;
+        let mut deletion = Box::pin(delete_meeting_inner("past-meeting", &state));
+
+        assert!(futures::poll!(&mut deletion).is_pending());
+        assert!(state.meeting_lifecycle.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn deleting_all_history_leaves_start_available_while_archiving() {
+        let state = AppState::new();
+        let _archive = state.recording_artifacts.lock().await;
+        let mut deletion = Box::pin(delete_meeting_history_inner(vec!["past-meeting".into()], &state));
+
+        assert!(futures::poll!(&mut deletion).is_pending());
+        assert!(state.meeting_lifecycle.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn deleting_all_history_allows_database_access_between_meetings() {
+        let directory = std::env::temp_dir().join(format!("nexq-history-{}", uuid::Uuid::new_v4()));
+        let db = crate::db::DatabaseManager::new(directory.clone()).unwrap();
+        let first = meetings::create_meeting(db.connection(), "Older meeting").unwrap().id;
+        let second = meetings::create_meeting(db.connection(), "Recent meeting").unwrap().id;
+        let db = std::sync::Arc::new(std::sync::Mutex::new(db));
+        let mut state = AppState::new();
+        state.database = Some(db.clone());
+        let mut deletion = Box::pin(delete_meeting_history_inner(
+            vec![first.clone(), second.clone()],
+            &state,
+        ));
+
+        assert!(futures::poll!(&mut deletion).is_pending());
+        {
+            let db = db.try_lock().unwrap();
+            assert!(meetings::get_meeting(db.connection(), &first).is_err());
+            assert!(meetings::get_meeting(db.connection(), &second).is_ok());
+        }
+        let outcome = deletion.await.unwrap();
+        drop(state);
+        drop(db);
+        std::fs::remove_dir_all(directory).unwrap();
+        assert_eq!(outcome.deleted_ids, [first, second]);
+        assert_eq!(outcome.failed, 0);
+    }
 
     #[test]
     fn past_transcript_labels_remote_speaker_tags() {
