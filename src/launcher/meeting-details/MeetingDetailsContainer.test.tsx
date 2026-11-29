@@ -122,6 +122,32 @@ describe("meeting history detail", () => {
     expect(screen.getByText("Alex")).toBeTruthy();
   });
 
+  it.each([
+    { action: "Cancel", displayedName: "Speaker 1", saveCount: 0 },
+    { action: "Save name", displayedName: "Alex", saveCount: 1 },
+  ])("handles clicking $action when WebKit would blur the input before the click", async ({
+    action, displayedName, saveCount,
+  }) => {
+    render(<MeetingDetails meetingId="Speaker meeting" onBack={onBack} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Speakers tab" }));
+    fireEvent.click(screen.getByRole("button", { name: /Rename Speaker 1/i }));
+    const name = screen.getByRole("textbox");
+    fireEvent.change(name, { target: { value: "Alex" } });
+    const button = screen.getByRole("button", { name: action });
+
+    // WebKit does not focus the button. If the mouse down is not canceled,
+    // the input blurs with no related target before the click is delivered.
+    await act(async () => {
+      if (fireEvent.mouseDown(button)) fireEvent.blur(name, { relatedTarget: null });
+    });
+    expect(renameSpeaker).not.toHaveBeenCalled();
+    fireEvent.mouseUp(button);
+    fireEvent.click(button);
+
+    expect(await screen.findByText(displayedName)).toBeVisible();
+    expect(renameSpeaker).toHaveBeenCalledTimes(saveCount);
+  });
+
   it("navigates a legacy elapsed bookmark to the matching epoch transcript line", async () => {
     const saved = meeting("Legacy bookmark");
     saved.transcript.push({ ...saved.transcript[0], id: "second", timestamp_ms: Date.parse(saved.start_time) + 5_000 });

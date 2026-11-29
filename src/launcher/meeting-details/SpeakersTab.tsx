@@ -122,6 +122,7 @@ function SpeakerRow({ speaker, color, allSpeakers, onRename }: SpeakerRowProps) 
               className="flex-1 rounded-md border border-primary/30 bg-background px-2 py-0.5 text-xs text-foreground outline-none focus:border-primary focus:ring-1 focus:ring-primary/20"
             />
             <button
+              onMouseDown={(event) => event.preventDefault()}
               onClick={handleSave}
               className="rounded p-0.5 text-success hover:bg-success/10 cursor-pointer"
               aria-label={t("speakers.row.saveName")}
@@ -129,6 +130,7 @@ function SpeakerRow({ speaker, color, allSpeakers, onRename }: SpeakerRowProps) 
               <Check className="h-3 w-3" />
             </button>
             <button
+              onMouseDown={(event) => event.preventDefault()}
               onClick={handleCancel}
               className="rounded p-0.5 text-muted-foreground hover:bg-secondary cursor-pointer"
               aria-label={t("common:actions.cancel")}
