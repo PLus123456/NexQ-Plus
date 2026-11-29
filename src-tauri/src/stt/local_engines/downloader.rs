@@ -132,16 +132,31 @@ pub fn extract_tar_bz2(
         .map_err(|e| format!("Invalid model archive: {e}"))?
     {
         let mut entry = entry.map_err(|e| format!("Invalid model archive entry: {e}"))?;
+        let kind = entry.header().entry_type();
+        if kind.is_pax_global_extensions() || kind.is_pax_local_extensions() {
+            continue;
+        }
         let path = entry
             .path()
             .map_err(|e| format!("Invalid archive path: {e}"))?;
-        if !path.strip_prefix(".").unwrap_or(&path).starts_with(root) {
+        let relative = path.strip_prefix(".").unwrap_or(&path);
+        if relative.as_os_str().is_empty() {
+            continue;
+        }
+        if !relative.starts_with(root) {
+            // macOS archives may include an AppleDouble sidecar beside the model directory.
+            if relative.parent() == Some(Path::new(""))
+                && relative
+                    .file_name()
+                    .is_some_and(|name| name.as_encoded_bytes().starts_with(b"._"))
+            {
+                continue;
+            }
             return Err(format!(
                 "Unexpected item in model archive: {}",
                 path.display()
             ));
         }
-        let kind = entry.header().entry_type();
         if kind.is_file() || kind.is_dir() {
             if !entry
                 .unpack_in(staging)
@@ -218,6 +233,78 @@ world 1
         assert!(extract_tar_bz2(&archive, &cancelled, &cancellation).is_err());
         assert!(!cancelled.exists());
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn write_archive(dir: &Path, entries: &[(&str, tar::EntryType, &[u8])]) -> std::path::PathBuf {
+        let encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+        for &(path, kind, data) in entries {
+            let mut header = tar::Header::new_old();
+            header.set_entry_type(kind);
+            header.set_mode(if kind.is_dir() { 0o755 } else { 0o644 });
+            header.set_mtime(0);
+            header.set_size(data.len() as u64);
+            // Preserve the test paths verbatim, including those the tar builder rejects.
+            header.as_old_mut().name[..path.len()].copy_from_slice(path.as_bytes());
+            header.set_cksum();
+            builder.append(&header, data).unwrap();
+        }
+        let contents = builder.into_inner().unwrap().finish().unwrap();
+        let path = dir.join("model.tar.bz2");
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[test]
+    fn archive_ignores_root_and_tar_metadata_entries() {
+        let dir = std::env::temp_dir().join(format!("nexq-bz2-test-{}", uuid::Uuid::new_v4()));
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let archive = write_archive(
+            &dir,
+            &[
+                ("./", tar::EntryType::Directory, b""),
+                (
+                    "pax_global_header",
+                    tar::EntryType::XGlobalHeader,
+                    b"14 comment=hi\n",
+                ),
+                ("pax_header", tar::EntryType::XHeader, b"14 comment=hi\n"),
+                ("./._root", tar::EntryType::Regular, b"metadata"),
+                ("./root/tokens.txt", tar::EntryType::Regular, b"hello 0\n"),
+            ],
+        );
+        let (_cancel, cancellation) = watch::channel(false);
+        let result = extract_tar_bz2(&archive, &out.join("root"), &cancellation);
+        let names: Vec<_> = std::fs::read_dir(&out)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        let tokens = std::fs::read_to_string(out.join("root/tokens.txt"));
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        result.unwrap();
+        assert_eq!(names, [std::ffi::OsString::from("root")]);
+        assert_eq!(tokens.unwrap(), "hello 0\n");
+    }
+
+    #[test]
+    fn archive_rejects_paths_outside_the_model_folder() {
+        let dir = std::env::temp_dir().join(format!("nexq-bz2-test-{}", uuid::Uuid::new_v4()));
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let (_cancel, cancellation) = watch::channel(false);
+
+        for invalid_path in ["../outside", "root/../outside", "outside", "._root/outside"] {
+            let archive = write_archive(&dir, &[(invalid_path, tar::EntryType::Regular, b"data")]);
+            assert!(
+                extract_tar_bz2(&archive, &out.join("root"), &cancellation).is_err(),
+                "{invalid_path} should be rejected"
+            );
+        }
+        assert!(!dir.join("outside").exists());
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
