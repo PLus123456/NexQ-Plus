@@ -14,6 +14,8 @@ const keyListeners = vi.hoisted(() => [] as Array<{ key: string; cb: (v: unknown
 const delayedAudioEvents = vi.hoisted(() => ({ paused: false, values: [] as unknown[] }));
 const invoke = vi.hoisted(() => vi.fn(async (_cmd: string, _args?: unknown): Promise<unknown> => null));
 let beforeAudioMigration: (() => Promise<void>) | undefined;
+/** Runs, then fails, the next meeting audio write (the native command errors). */
+let failingAudioWrite: (() => Promise<void>) | undefined;
 
 function writeSetting(key: string, value: unknown) {
   saved.set(key, structuredClone(value));
@@ -40,6 +42,12 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: async (cmd: string, args?: unknown) => {
     if (cmd !== "mutate_meeting_audio_config") return invoke(cmd, args);
     const { mutation } = args as { mutation: MeetingAudioConfigMutation };
+    if (failingAudioWrite) {
+      const before = failingAudioWrite;
+      failingAudioWrite = undefined;
+      await before();
+      throw new Error("The settings store is unavailable");
+    }
     if (mutation.type === "edit" && mutation.migration && beforeAudioMigration) {
       const before = beforeAudioMigration;
       beforeAudioMigration = undefined;
@@ -208,6 +216,7 @@ describe("configStore: meeting recording across windows", () => {
 
   afterEach(() => {
     beforeAudioMigration = undefined;
+    failingAudioWrite = undefined;
     delayedAudioEvents.paused = false;
     delayedAudioEvents.values.length = 0;
     vi.restoreAllMocks();
@@ -238,6 +247,24 @@ describe("configStore: meeting recording across windows", () => {
 
     expect(launcher.getState().recordingEnabled).toBe(true);
     expect(overlay.getState().meetingAudioConfig?.recording_enabled).toBe(true);
+  });
+
+  it("rereads the saved config after a failed write, with the other window's change", async () => {
+    saved.set("meetingAudioConfig", { ...defaultMeetingAudioConfig("macos", "en-US"), recording_enabled: false });
+    const launcher = await openWindow();
+    const overlay = await openWindow();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const config = overlay.getState().meetingAudioConfig as MeetingAudioConfig;
+    failingAudioWrite = async () => {
+      // The overlay's change lands while the launcher's write is queued.
+      overlay.getState().setMeetingAudioConfig({ ...config, them: { ...config.them, language: "zh-CN" } });
+      await vi.waitFor(() => expect((saved.get("meetingAudioConfig") as MeetingAudioConfig).them.language).toBe("zh-CN"));
+    };
+
+    launcher.getState().setMeetingAudioConfig({ ...config, you: { ...config.you, language: "de-DE" } });
+
+    await vi.waitFor(() => expect(launcher.getState().meetingAudioConfig?.them.language).toBe("zh-CN"));
+    expect(launcher.getState().meetingAudioConfig?.you.language).toBe(config.you.language);
   });
 
   it("gives the per-party config precedence over a legacy recording key change", async () => {

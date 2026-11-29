@@ -350,10 +350,12 @@ function persistMeetingAudioEdit(mutation: MeetingAudioConfigMutation): Promise<
   });
   meetingAudioWrite = write;
   // Keep this window's optimistic state until its queued edits reach the store.
-  void write.then(async (saved) => {
+  // Then reread it, even after a failed write: changes other windows made
+  // meanwhile were skipped, and a failed edit must not stay on screen.
+  void write.then(async () => {
     if (meetingAudioWrite !== write) return;
     meetingAudioWrite = undefined;
-    if (saved !== undefined) await refreshSavedMeetingAudioConfig();
+    await refreshSavedMeetingAudioConfig();
   }).catch((error) => console.error("[configStore] Failed to refresh meeting audio settings:", error));
   return write;
 }
