@@ -26,7 +26,9 @@ pub enum StreamEvent {
     Usage { prompt_tokens: u64, completion_tokens: u64 },
     /// An error the server sent inside a successful (200) response.
     Error(String),
-    /// End of the stream (`[DONE]`, Ollama's `done: true`).
+    /// The model finished. Metadata may still follow.
+    Finished,
+    /// End of the stream (`[DONE]`, Ollama's `done: true`, Anthropic's `message_stop`).
     Done,
 }
 
@@ -78,6 +80,9 @@ pub fn events_from_json(value: &Value, reasoning: ReasoningMode) -> Vec<StreamEv
                 }
             }
         }
+        if has_completion_reason(choice.get("finish_reason")) {
+            events.push(StreamEvent::Finished);
+        }
     } else if let Some(message) = value.get("message").filter(|m| m.is_object()) {
         // Ollama `/api/chat`.
         if want_reasoning {
@@ -109,6 +114,10 @@ pub fn events_from_json(value: &Value, reasoning: ReasoningMode) -> Vec<StreamEv
         events.push(StreamEvent::Done);
     }
     events
+}
+
+pub(super) fn has_completion_reason(reason: Option<&Value>) -> bool {
+    reason.and_then(Value::as_str).is_some_and(|reason| !reason.trim().is_empty())
 }
 
 fn push_content(events: &mut Vec<StreamEvent>, text: &str) {

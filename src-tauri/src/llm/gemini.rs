@@ -205,6 +205,15 @@ impl GeminiDecoder {
                 });
             }
         }
+        let finished = data.pointer("/candidates/0/finishReason")
+            .and_then(Value::as_str)
+            .is_some_and(|reason| !matches!(reason.trim(), "" | "FINISH_REASON_UNSPECIFIED"));
+        let prompt_blocked = data.pointer("/promptFeedback/blockReason")
+            .and_then(Value::as_str)
+            .is_some_and(|reason| !matches!(reason.trim(), "" | "BLOCK_REASON_UNSPECIFIED"));
+        if finished || prompt_blocked {
+            out.push(StreamEvent::Finished);
+        }
     }
 
     fn line(&mut self, line: &str, out: &mut Vec<StreamEvent>) {
@@ -318,6 +327,17 @@ mod tests {
         let mut events = decoder.push(b"[{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"a\"}]}}]},\n{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"b\"}]}}]}]");
         events.extend(decoder.finish());
         assert_eq!(events, vec![StreamEvent::Content("a".into()), StreamEvent::Content("b".into())]);
+    }
+
+    #[test]
+    fn unspecified_finish_and_block_reasons_do_not_complete_the_response() {
+        let mut decoder = GeminiDecoder::new(&CompatFlags::default(), false);
+        let data = concat!(
+            "data: {\"candidates\":[{\"finishReason\":\"FINISH_REASON_UNSPECIFIED\"}]}\n\n",
+            "data: {\"promptFeedback\":{\"blockReason\":\"BLOCK_REASON_UNSPECIFIED\"}}\n\n",
+        );
+        assert!(decoder.push(data.as_bytes()).is_empty());
+        assert!(decoder.finish().is_empty());
     }
 
     #[test]

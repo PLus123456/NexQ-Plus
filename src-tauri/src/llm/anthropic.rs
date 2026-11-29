@@ -220,6 +220,10 @@ impl AnthropicDecoder {
             .take()
             .or_else(|| data.get("type").and_then(Value::as_str).map(str::to_string))
             .unwrap_or_default();
+        if let Some(message) = compat::error_message(data) {
+            out.push(StreamEvent::Error(message));
+            return;
+        }
         match event_type.as_str() {
             "message_start" => {
                 if let Some(it) = data.pointer("/message/usage/input_tokens").and_then(Value::as_u64) {
@@ -228,38 +232,54 @@ impl AnthropicDecoder {
                 }
             }
             "content_block_delta" => {
-                let delta = data.get("delta");
-                let delta_type = delta.and_then(|d| d.get("type")).and_then(Value::as_str).unwrap_or("text_delta");
-                match delta_type {
-                    "thinking_delta" => {
-                        if self.reasoning == ReasoningMode::Auto {
-                            if let Some(text) = delta.and_then(|d| d.get("thinking")).and_then(Value::as_str) {
-                                if !text.is_empty() {
-                                    out.push(StreamEvent::Reasoning(text.to_string()));
-                                }
-                            }
-                        }
-                    }
-                    _ => {
-                        if let Some(text) = delta.and_then(|d| d.get("text")).and_then(Value::as_str) {
-                            out.extend(self.think.push(text));
-                        }
-                    }
+                if let Some(delta) = data.get("delta") {
+                    self.content(delta, out);
                 }
             }
             "message_delta" => {
                 if let Some(ot) = data.pointer("/usage/output_tokens").and_then(Value::as_u64) {
                     out.push(StreamEvent::Usage { prompt_tokens: self.input_tokens, completion_tokens: ot });
                 }
+                if compat::has_completion_reason(data.pointer("/delta/stop_reason")) {
+                    out.push(StreamEvent::Finished);
+                }
             }
             "message_stop" => out.push(StreamEvent::Done),
-            "error" => {
-                let message = compat::error_message(data).unwrap_or_else(|| "Unknown Anthropic error".to_string());
-                out.push(StreamEvent::Error(message));
+            "message" if !self.saw_sse => {
+                if let Some(blocks) = data.get("content").and_then(Value::as_array) {
+                    for block in blocks {
+                        self.content(block, out);
+                    }
+                }
+                let prompt = data.pointer("/usage/input_tokens").and_then(Value::as_u64);
+                let completion = data.pointer("/usage/output_tokens").and_then(Value::as_u64);
+                if prompt.is_some() || completion.is_some() {
+                    out.push(StreamEvent::Usage {
+                        prompt_tokens: prompt.unwrap_or(0),
+                        completion_tokens: completion.unwrap_or(0),
+                    });
+                }
+                if compat::has_completion_reason(data.get("stop_reason")) {
+                    out.push(StreamEvent::Finished);
+                }
+            }
+            "error" => out.push(StreamEvent::Error("Unknown Anthropic error".to_string())),
+            _ => {}
+        }
+    }
+
+    fn content(&mut self, block: &Value, out: &mut Vec<StreamEvent>) {
+        match block.get("type").and_then(Value::as_str) {
+            Some("thinking" | "thinking_delta") => {
+                if self.reasoning == ReasoningMode::Auto {
+                    if let Some(text) = block.get("thinking").and_then(Value::as_str).filter(|text| !text.is_empty()) {
+                        out.push(StreamEvent::Reasoning(text.to_string()));
+                    }
+                }
             }
             _ => {
-                if let Some(message) = compat::error_message(data) {
-                    out.push(StreamEvent::Error(message));
+                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    out.extend(self.think.push(text));
                 }
             }
         }

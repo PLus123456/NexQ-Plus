@@ -240,6 +240,8 @@ pub struct StreamTotals {
     pub saw_content: bool,
     pub thinking_signalled: bool,
     pub done: bool,
+    /// The model finished generating even if the transport still has events.
+    finished: bool,
 }
 
 /// Reads `response` through `decoder`: content goes to `out`, the first
@@ -276,7 +278,7 @@ pub async fn pump(
     }
     let events = decoder.finish();
     handle_events(events, &mut totals, params, out, url)?;
-    if !totals.saw_content && !totals.done {
+    if !totals.saw_content && !totals.done && !totals.finished {
         check_cancelled(params)?;
         let message = "The model server closed the answer without sending text or a completion event".to_string();
         out.error(&message);
@@ -328,6 +330,7 @@ fn handle_events(
                     body: None,
                 });
             }
+            StreamEvent::Finished => totals.finished = true,
             StreamEvent::Done => totals.done = true,
         }
     }
@@ -1447,14 +1450,79 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_body_without_text_or_completion_fails_the_stream() {
-        let (base, _) = serve(vec![Canned::json(200, "{}")]).await;
+    async fn openai_finish_reason_without_done_keeps_later_usage() {
+        let (base, _) = serve(vec![Canned::sse(&[
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":16}}\n\n",
+        ])]).await;
         let client = HttpLlmClient::new(&compat_conn(&base), None, &HashMap::new()).unwrap();
         let out = RecordingOutput::default();
-        let failure = client.stream_with(&messages(), "m", &GenerationParams::default(), &out).await.unwrap_err();
-        assert_eq!(failure.kind, FailureKind::Stream);
+        let result = client.stream_with(&messages(), "m", &GenerationParams::default(), &out).await.unwrap();
         assert!(out.text().is_empty());
-        assert_eq!(out.errors.lock().unwrap().as_slice(), &[failure.message]);
+        assert_eq!((result.stats.prompt_tokens, result.stats.completion_tokens), (4, 16));
+    }
+
+    #[tokio::test]
+    async fn gemini_completion_without_text_succeeds() {
+        let responses = [
+            "data: {\"candidates\":[{\"finishReason\":\"MAX_TOKENS\"}]}\n\n",
+            "data: {\"candidates\":[{\"finishReason\":\"SAFETY\"}]}\n\n",
+            "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n",
+        ];
+        for response in responses {
+            let (base, _) = serve(vec![Canned::sse(&[response])]).await;
+            let client = HttpLlmClient::new(&conn_of(LlmKind::Gemini, &base, Auto), None, &HashMap::new()).unwrap();
+            let out = RecordingOutput::default();
+            client.stream_with(&messages(), "m", &GenerationParams::default(), &out).await.unwrap();
+            assert!(out.text().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_stop_reason_without_message_stop_succeeds() {
+        let (base, _) = serve(vec![Canned::sse(&[
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n",
+        ])]).await;
+        let client = HttpLlmClient::new(&conn_of(LlmKind::Anthropic, &base, Auto), None, &HashMap::new()).unwrap();
+        let out = RecordingOutput::default();
+        client.stream_with(&messages(), "m", &GenerationParams::default(), &out).await.unwrap();
+        assert!(out.text().is_empty());
+    }
+
+    #[tokio::test]
+    async fn whole_json_completions_succeed_when_the_server_ignores_streaming() {
+        let responses = [
+            (LlmKind::OpenAiCompat, "{\n  \"choices\": [{\"message\":{\"content\":null},\"finish_reason\":\"length\"}]\n}", ""),
+            (LlmKind::Gemini, "[\n  {\"candidates\":[{\"finishReason\":\"MAX_TOKENS\"}]}\n]", ""),
+            (LlmKind::Anthropic, "{\n  \"type\":\"message\",\n  \"stop_reason\":\"max_tokens\",\n  \"content\":[]\n}", ""),
+            (LlmKind::Anthropic, r#"{"type":"message","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}]}"#, "ok"),
+        ];
+        for (kind, response, expected_text) in responses {
+            let (base, _) = serve(vec![Canned::json(200, response)]).await;
+            let client = HttpLlmClient::new(&conn_of(kind, &base, Auto), None, &HashMap::new()).unwrap();
+            let out = RecordingOutput::default();
+            client.stream_with(&messages(), "m", &GenerationParams::default(), &out).await.unwrap();
+            assert_eq!(out.text(), expected_text);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_without_text_or_completion_fails_the_stream() {
+        let responses = [
+            Canned::new(200, "text/event-stream", vec![]),
+            Canned::json(200, "{}"),
+            Canned::sse(&["data: {\"choices\":[{\"delta\":{},\"finish_reason\":null}]}\n\n"]),
+            Canned::sse(&["data: {\"choices\":[{\"delta\":{},\"finish_reason\":\" \"}]}\n\n"]),
+        ];
+        for response in responses {
+            let (base, _) = serve(vec![response]).await;
+            let client = HttpLlmClient::new(&compat_conn(&base), None, &HashMap::new()).unwrap();
+            let out = RecordingOutput::default();
+            let failure = client.stream_with(&messages(), "m", &GenerationParams::default(), &out).await.unwrap_err();
+            assert_eq!(failure.kind, FailureKind::Stream);
+            assert!(out.text().is_empty());
+            assert_eq!(out.errors.lock().unwrap().as_slice(), &[failure.message]);
+        }
     }
 
     #[tokio::test]
