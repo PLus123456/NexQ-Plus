@@ -188,6 +188,21 @@ function useWindowHover(interactive: boolean) {
   const [hovered, setHovered] = useState(false);
   const draggingControl = useRef<"resize" | "range" | null>(null);
 
+  // A range drag stays active while the last pointer event reported held buttons.
+  // A later event with no buttons can recover a missed pointerup.
+  const clearReleasedRange = useCallback((buttons: number) => {
+    if (draggingControl.current !== "range" || buttons !== 0) return false;
+    draggingControl.current = null;
+    return true;
+  }, []);
+  const onMouseLeave = useCallback(() => {
+    if (!draggingControl.current) setHovered(false);
+  }, []);
+  const onPointerLeave = useCallback((event: Pick<PointerEvent, "buttons">) => {
+    clearReleasedRange(event.buttons);
+    onMouseLeave();
+  }, [clearReleasedRange, onMouseLeave]);
+
   // Locking stops cursor events from reaching the window: clear hover now so
   // unlocking later doesn't bring the frame back while the mouse is elsewhere.
   useEffect(() => {
@@ -227,12 +242,11 @@ function useWindowHover(interactive: boolean) {
     let checking = false;
 
     const verifyCursor = () => {
-      if (cancelled || checking || draggingControl.current === "resize") return;
+      if (cancelled || checking || draggingControl.current) return;
       checking = true;
       void isCursorInsideWindow()
         .then((inside) => {
-          if (!cancelled && draggingControl.current !== "resize" && inside === false) {
-            draggingControl.current = null;
+          if (!cancelled && !draggingControl.current && inside === false) {
             setHovered(false);
           }
         })
@@ -241,9 +255,8 @@ function useWindowHover(interactive: boolean) {
         });
     };
 
-    const clearIfNotDragging = (event: MouseEvent) => {
-      if (event.buttons === 0 && draggingControl.current === "range") draggingControl.current = null;
-      if (!draggingControl.current) setHovered(false);
+    const onPointerMotion = (e: PointerEvent) => {
+      if (clearReleasedRange(e.buttons)) verifyCursor();
     };
     const clear = () => {
       draggingControl.current = null;
@@ -265,10 +278,11 @@ function useWindowHover(interactive: boolean) {
     };
 
     const docEl = document.documentElement;
-    docEl.addEventListener("mouseleave", clearIfNotDragging);
-    docEl.addEventListener("pointerleave", clearIfNotDragging);
+    docEl.addEventListener("mouseleave", onMouseLeave);
+    docEl.addEventListener("pointerleave", onPointerLeave);
     window.addEventListener("blur", clear);
     document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("pointermove", onPointerMotion, true);
     window.addEventListener("pointerup", onPointerRelease, true);
     window.addEventListener("pointercancel", onPointerRelease, true);
     window.addEventListener("lostpointercapture", onPointerRelease, true);
@@ -277,19 +291,22 @@ function useWindowHover(interactive: boolean) {
     return () => {
       cancelled = true;
       clearInterval(timer);
-      docEl.removeEventListener("mouseleave", clearIfNotDragging);
-      docEl.removeEventListener("pointerleave", clearIfNotDragging);
+      docEl.removeEventListener("mouseleave", onMouseLeave);
+      docEl.removeEventListener("pointerleave", onPointerLeave);
       window.removeEventListener("blur", clear);
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("pointermove", onPointerMotion, true);
       window.removeEventListener("pointerup", onPointerRelease, true);
       window.removeEventListener("pointercancel", onPointerRelease, true);
       window.removeEventListener("lostpointercapture", onPointerRelease, true);
     };
-  }, [hovered, interactive]);
+  }, [hovered, interactive, clearReleasedRange, onMouseLeave, onPointerLeave]);
 
-  const onPointerEnter = useCallback(() => {
-    if (interactive) setHovered(true);
-  }, [interactive]);
+  const onPointerEnter = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!interactive) return;
+    clearReleasedRange(e.buttons);
+    setHovered(true);
+  }, [interactive, clearReleasedRange]);
 
   const onPointerMove = useCallback(
     (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -306,15 +323,11 @@ function useWindowHover(interactive: boolean) {
     [interactive],
   );
 
-  const onLeave = useCallback(() => {
-    if (!draggingControl.current) setHovered(false);
-  }, []);
-
   const onPointerDownCapture = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     const target = e.target as HTMLElement | null;
     if (target?.closest("[data-resize-edge]")) draggingControl.current = "resize";
-    else if (target?.closest('input[type="range"]')) draggingControl.current = "range";
+    else if (e.buttons !== 0 && target?.closest('input[type="range"]')) draggingControl.current = "range";
   }, []);
 
   const clearHover = useCallback(() => {
@@ -328,8 +341,8 @@ function useWindowHover(interactive: boolean) {
     handlers: {
       onPointerEnter,
       onPointerMove,
-      onPointerLeave: onLeave,
-      onMouseLeave: onLeave,
+      onPointerLeave,
+      onMouseLeave,
       onPointerDownCapture,
     },
   };

@@ -441,17 +441,26 @@ describe("CaptionsWindow", () => {
     expect(screen.queryByTestId("captions-frame")).toBeNull();
   });
 
-  it("clears the frame when a backdrop-slider drag leaves without releasing in the webview", async () => {
+  it.each(["pointerup", "pointermove"])("keeps the backdrop slider visible until %s reports release outside", async (releaseEvent) => {
     pointerMock.physicalRect = { x: 512, y: 1280, width: 2000, height: 458 };
     pointerMock.cursor = { x: 1000, y: 1500 };
     await open();
     vi.useFakeTimers();
-    fireEvent.pointerEnter(document.querySelector("[data-captions-root]")!);
+    const root = document.querySelector("[data-captions-root]")!;
+    fireEvent.pointerEnter(root);
     fireEvent.pointerDown(screen.getByRole("slider"), { button: 0, buttons: 1, pointerId: 1 });
 
     pointerMock.cursor = { x: 10, y: 10 };
+    fireEvent.pointerLeave(root, { buttons: 1, pointerId: 1 });
+    await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+    expect(screen.getByTestId("captions-frame")).toBeInTheDocument();
+    expect(screen.getByRole("toolbar").style.opacity).toBe("1");
+
+    // A subsequent move with no buttons also recovers a dropped pointerup.
+    fireEvent(window, new PointerEvent(releaseEvent, { buttons: 0, pointerId: 1, clientY: -10 }));
     await act(async () => { await vi.advanceTimersByTimeAsync(150); });
     expect(screen.queryByTestId("captions-frame")).toBeNull();
+    expect(screen.getByRole("toolbar").style.opacity).toBe("0");
   });
 
   describe("pointer check on screens with different scales (macOS)", () => {
