@@ -269,15 +269,31 @@ describe("Web Speech meeting end", () => {
     expect(useTranscriptStore.getState().segments.map((segment) => segment.text)).toEqual(["after unmute"]);
   });
 
-  it("does not restart after permission, capture, or language errors", async () => {
+  it("keeps retrying transient network failures throughout the meeting", async () => {
+    renderHook(useSpeechRecognition);
+    const recognition = FakeRecognition.instances[0];
+    for (let i = 0; i < 10; i += 1) {
+      act(() => {
+        recognition.onerror?.({ error: "network" });
+        recognition.onend?.();
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+      expect(recognition.start).toHaveBeenCalledTimes(i + 2);
+    }
+    expect(emit).not.toHaveBeenCalledWith("capture_warning", expect.anything());
+  });
+
+  it("reports a terminal error once and stops restarting", async () => {
     const { unmount } = renderHook(useSpeechRecognition);
     const recognition = FakeRecognition.instances[0];
     act(() => {
+      recognition.onerror?.({ error: "not-allowed" });
       recognition.onerror?.({ error: "not-allowed" });
       recognition.onend?.();
     });
     await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
     expect(recognition.start).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(emit).mock.calls.filter(([name]) => name === "capture_warning")).toHaveLength(1);
     unmount();
   });
 });

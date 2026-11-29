@@ -171,7 +171,7 @@ export function useSpeechRecognition() {
     let aborted = false;
     let terminalError = false;
     let acceptingResults = true;
-    let restartFailures = 0;
+    let restartDelay = 300;
     let restartTimer: ReturnType<typeof setTimeout> | undefined;
     let stopTimer: ReturnType<typeof setTimeout> | undefined;
     let stopping: Promise<void> | undefined;
@@ -235,13 +235,21 @@ export function useSpeechRecognition() {
     };
 
     const scheduleRestart = () => {
-      if (!mayStart() || restartTimer || restartFailures > 5) return;
-      const delay = Math.min(300 * 2 ** restartFailures, 4000);
+      if (!mayStart() || restartTimer) return;
       restartTimer = setTimeout(() => {
         restartTimer = undefined;
         if (!mayStart()) return;
         void ensureIpolicyOverride().catch(() => {}).then(start);
-      }, delay);
+      }, restartDelay);
+    };
+    const recordError = (reason: string, terminal: boolean) => {
+      if (terminalError) return;
+      if (terminal) {
+        terminalError = true;
+        void emit("capture_warning", t("misc:hooks.webSpeech.stoppedWithError", { reason })).catch(() => {});
+      } else {
+        restartDelay = Math.min(restartDelay * 2, 4000);
+      }
     };
     const start = () => {
       if (!mayStart() || !recognition) return;
@@ -251,9 +259,8 @@ export function useSpeechRecognition() {
         instanceStarted.current = true;
       } catch (error) {
         running = false;
-        terminalError = error instanceof DOMException &&
-          ["NotAllowedError", "NotFoundError", "SecurityError", "NotSupportedError"].includes(error.name);
-        restartFailures += 1;
+        const name = error instanceof Error ? error.name : String(error);
+        recordError(name, ["NotAllowedError", "NotFoundError", "SecurityError", "NotSupportedError"].includes(name));
         scheduleRestart();
       }
     };
@@ -268,7 +275,7 @@ export function useSpeechRecognition() {
       instance.lang = sttLanguage || "en-US";
       instance.onresult = (event: SpeechRecognitionEvent) => {
         if (!acceptingResults || isMuted() || !isCurrentMeeting()) return;
-        restartFailures = 0;
+        restartDelay = 300;
         for (let index = event.resultIndex; index < event.results.length; index += 1) {
           const result = event.results[index];
           const transcript = result[0].transcript.trim();
@@ -292,8 +299,7 @@ export function useSpeechRecognition() {
       };
       instance.onerror = ({ error }) => {
         if (stopping || error === "no-speech") return;
-        terminalError ||= TERMINAL_RECOGNITION_ERRORS.has(error);
-        restartFailures += 1;
+        recordError(error, TERMINAL_RECOGNITION_ERRORS.has(error));
         console.warn("[STT] Web Speech recognition error:", error);
       };
       instance.onend = () => {

@@ -180,6 +180,7 @@
   },
   "hooks": {
     "webSpeech": {
+      "stoppedWithError": "Web Speech 已停止转写（{{reason}}）。",
       "autoDetect": {
         "stopped": "已停止转写“{{side}}”：Web Speech 无法自动检测语言。请选择一种语言（立即生效），或为“{{side}}”换一个识别引擎。",
         "notTranscribed": "“{{side}}”不会被转写：Web Speech 无法自动检测语言。请选择一种语言（立即生效），或为“{{side}}”换一个识别引擎。"
