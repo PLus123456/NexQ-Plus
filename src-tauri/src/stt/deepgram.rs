@@ -99,8 +99,8 @@ const PENDING_AUDIO_MAX_SAMPLES: usize = 30 * SAMPLE_RATE as usize;
 /// How long stop_stream waits for Deepgram's last results after CloseStream.
 const FINAL_RESULTS_WAIT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const INITIAL_CONNECT_BUDGET: Duration = Duration::from_secs(12);
-const INITIAL_CONNECT_ATTEMPTS: u32 = 3;
+const INITIAL_CONNECT_BUDGET: Duration = Duration::from_secs(30);
+const INITIAL_CONNECT_ATTEMPTS: u32 = 5;
 
 /// Audio piled up while "connected" (writer stuck on a half-open socket):
 /// treat the connection as lost and reconnect (5 s).
@@ -507,7 +507,7 @@ impl DeepgramSTT {
         loop {
             let outcome = Self::connect(&self.api_key, url, CONNECT_TIMEOUT).await;
             let Err(e) = &outcome else { return outcome };
-            if attempt >= INITIAL_CONNECT_ATTEMPTS || e.is_terminal() || matches!(e, ConnectError::RateLimited) {
+            if attempt >= INITIAL_CONNECT_ATTEMPTS || e.is_terminal() {
                 return outcome;
             }
             let backoff = reconnect_backoff(attempt);
@@ -1634,8 +1634,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_credentials_and_rate_limit_fail_initial_connect_without_retries() {
-        for status in [http::StatusCode::UNAUTHORIZED, http::StatusCode::FORBIDDEN, http::StatusCode::TOO_MANY_REQUESTS] {
+    async fn rejected_credentials_fail_initial_connect_without_retries() {
+        for status in [http::StatusCode::UNAUTHORIZED, http::StatusCode::FORBIDDEN] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("ws://{}/v1/listen", listener.local_addr().unwrap());
             let server = tokio::spawn(async move {
@@ -1651,6 +1651,34 @@ mod tests {
             assert_eq!(provider.connection_state.load(Ordering::SeqCst), 3);
             server.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn initial_connect_retries_after_two_rate_limits() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/v1/listen", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                reject_handshake(socket, http::StatusCode::TOO_MANY_REQUESTS).await;
+            }
+            use futures::StreamExt;
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                if msg.to_text().is_ok_and(|text| text.contains("CloseStream")) {
+                    ws.close(None).await.unwrap();
+                    break;
+                }
+            }
+        });
+        let mut provider = DeepgramSTT::with_api_key("test");
+        provider.url_override = Some(url);
+        let (tx, _) = mpsc::channel(8);
+        tokio::time::timeout(Duration::from_secs(10), provider.start_stream(tx))
+            .await.unwrap().unwrap();
+        provider.stop_stream().await.unwrap();
+        server.await.unwrap();
     }
 
     #[tokio::test]
