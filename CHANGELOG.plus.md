@@ -4,6 +4,43 @@ What changed in each NexQ Plus release. The update dialog reads this file;
 `npm run release:plus` adds an entry. Upstream NexQ's own history is in
 CHANGELOG.md.
 
+## [2.41.6](https://github.com/PLus123456/NexQ-Plus/compare/plus-v2.41.5...plus-v2.41.6) (2026-11-29)
+
+### Bug Fixes
+
+* **sources:** keep an MCP secret that couldn't be read instead of overwriting it
+* **meetings:** end without waiting when the overlay window is gone
+* **config:** reread meeting audio settings after a failed write
+* **quit:** say a quit is saving the meeting and ignore a double press
+* **credentials:** read STT keys at meeting start despite a keychain cooldown
+* **config:** finish legacy audio migrations across a recording toggle
+* **config:** preserve exclusive engines and complete preset selections
+* **markdown:** recognize TeX after numeric unit expressions
+* **meetings:** finish recovery when the native overlay was destroyed
+* **config:** merge concurrent meeting audio preferences atomically
+* **quit:** finish interrupted audio switches and reset failed exits after meeting end
+* **markdown:** preserve prices before formatted prose
+* **stt:** drain cloud batches in order and tolerate slow requests
+* **updater:** order completion events and immediate download retries
+* **deepgram:** retry temporary rate limits during initial connection
+* **quit:** recover meeting saves and handle repeated and macOS quit requests
+* **credentials:** cool down failed macOS keychain reads
+* **llm:** recognize provider completion without answer text
+* **models:** recover backups from interrupted model publishing
+* **translation:** allow explicit credential saves after a failed test
+* **recording:** keep the meeting recording preference across windows
+* **captions:** keep controls visible during a range drag
+* **shortcuts:** reclaim stale bindings after a window reload
+* **history:** keep speaker rename actions from blurring the input
+* **markdown:** preserve TeX delimiters after numeric expressions
+* **cli:** tighten writable session directories owned by the user
+* **models:** skip harmless metadata when extracting model archives
+* **models:** clean interrupted download directories on startup
+* **updater:** time out stalled transfers while allowing slow downloads
+* **history:** release meeting locks and preserve shared recordings
+* **windows:** recover from a stale default microphone override
+* **web-speech:** keep retrying transient recognition errors
+
 ## [2.41.5](https://github.com/PLus123456/NexQ-Plus/compare/plus-v2.41.4...plus-v2.41.5) (2026-11-29)
 
 ### Bug Fixes

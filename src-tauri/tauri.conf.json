@@ -2,7 +2,7 @@
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "NexQ Plus",
   "mainBinaryName": "nexq-plus",
-  "version": "2.41.5",
+  "version": "2.41.6",
   "identifier": "com.plus.nexq",
   "build": {
     "beforeDevCommand": "node scripts/fetch-onnxruntime.mjs && npm run dev",
