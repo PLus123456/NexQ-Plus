@@ -21,13 +21,13 @@ use async_trait::async_trait;
 use futures::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tauri::AppHandle;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::audio::AudioChunk;
-use crate::stt::cloud_http::{self, BatchStatus, BatchTiming};
+use crate::stt::cloud_http::{self, BatchStatus, BatchTiming, STOP_DRAIN, STOP_FORWARD_GRACE};
 use crate::stt::provider::{STTProvider, STTProviderType, TranscriptResult};
 
 /// Sample rate expected by the audio pipeline (16 kHz mono).
@@ -35,8 +35,6 @@ const SAMPLE_RATE: u32 = 16000;
 const TRANSCRIPTIONS_URL: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
 const MAX_IN_FLIGHT: usize = 8;
 const BATCH_QUEUE_CAPACITY: usize = 8;
-const STOP_DRAIN: Duration = cloud_http::REQUEST_TIMEOUT.saturating_add(Duration::from_millis(500));
-const STOP_GRACE: Duration = Duration::from_millis(500);
 
 /// RMS threshold for i16 PCM silence detection.
 /// Segments with RMS below this are considered silence and skipped.
@@ -140,6 +138,7 @@ struct RequestContext {
 
 struct GroqStream {
     batches: Option<mpsc::Sender<Batch>>,
+    cancel_requests: watch::Sender<bool>,
     worker: JoinHandle<()>,
     accumulator: JoinHandle<()>,
 }
@@ -187,7 +186,7 @@ pub struct GroqWhisperSTT {
     /// Party role ("You" or "Them") for event attribution.
     party: String,
     #[cfg(test)]
-    transcriptions_url: Option<String>,
+    pub(super) transcriptions_url: Option<String>,
 }
 
 impl GroqWhisperSTT {
@@ -407,6 +406,7 @@ impl GroqWhisperSTT {
                 if resp.status().is_success() {
                     match resp.json::<GroqWhisperResponse>().await {
                         Ok(groq_resp) => {
+                            ctx.status.succeeded();
                             if let Some(text) = groq_resp.text {
                                 let text = text.trim().to_string();
                                 if !text.is_empty() {
@@ -435,6 +435,7 @@ impl GroqWhisperSTT {
                             }
                         }
                         Err(e) => {
+                            ctx.status.failed("groq_whisper");
                             log::error!("GroqWhisperSTT: Failed to parse response: {}", e);
                             if let Some(handle) = app_handle {
                                 super::emit_stt_debug(
@@ -467,6 +468,7 @@ impl GroqWhisperSTT {
                 }
             }
             Err(e) => {
+                ctx.status.failed("groq_whisper");
                 log::error!("GroqWhisperSTT: Request failed: {}", e);
                 if let Some(handle) = app_handle {
                     super::emit_stt_debug(
@@ -488,16 +490,19 @@ impl GroqWhisperSTT {
         ctx: RequestContext,
         mut batches: mpsc::Receiver<Batch>,
         acc_tx: mpsc::Sender<AccumulatorMsg>,
+        cancel_requests: watch::Receiver<bool>,
     ) {
         let ctx = Arc::new(ctx);
         let ordered = stream::poll_fn(move |cx| batches.poll_recv(cx))
             .map(|batch| {
                 let ctx = ctx.clone();
+                let cancel_requests = cancel_requests.clone();
                 async move {
                     let Batch::Audio { segment, config, timing } = batch else {
                         return AccumulatorMsg::Silence;
                     };
-                    match Self::call_api(&ctx, &config, segment).await {
+                    let request = Self::call_api(&ctx, &config, segment);
+                    match cloud_http::run_until_cancelled(cancel_requests, request).await {
                         Some(text) if !Self::is_hallucination(&text) => {
                             AccumulatorMsg::Speech { text, timing }
                         }
@@ -619,9 +624,11 @@ impl STTProvider for GroqWhisperSTT {
         };
         let (batch_tx, batch_rx) = mpsc::channel(BATCH_QUEUE_CAPACITY);
         let (acc_tx, acc_rx) = mpsc::channel(MAX_IN_FLIGHT);
+        let (cancel_requests, cancelled) = watch::channel(false);
         self.stream = Some(GroqStream {
             batches: Some(batch_tx),
-            worker: tokio::spawn(Self::transcribe_batches(ctx, batch_rx, acc_tx)),
+            cancel_requests,
+            worker: tokio::spawn(Self::transcribe_batches(ctx, batch_rx, acc_tx, cancelled)),
             accumulator: tokio::spawn(Self::accumulate(acc_rx, result_tx, self.app_handle.clone())),
         });
         self.audio_buffer.clear();
@@ -758,16 +765,22 @@ impl STTProvider for GroqWhisperSTT {
             (&mut stream.worker).await
         })
         .await;
+        let forwarding_deadline = tokio::time::Instant::now() + STOP_FORWARD_GRACE;
         match drained {
             Ok(Ok(())) => {}
             Ok(Err(e)) => self.emit_debug("warn", &format!("Groq transcription worker stopped early: {e}")),
             Err(_) => {
-                stream.worker.abort();
-                let _ = (&mut stream.worker).await;
                 self.emit_debug("warn", "Stopped waiting for Groq; queued or in-flight audio may be missing");
+                // Cancel requests that have not completed, while letting the
+                // ordered worker hand over replies it already received.
+                stream.cancel_requests.send_replace(true);
+                if tokio::time::timeout_at(forwarding_deadline, &mut stream.worker).await.is_err() {
+                    stream.worker.abort();
+                    let _ = (&mut stream.worker).await;
+                }
             }
         }
-        if tokio::time::timeout(STOP_GRACE, &mut stream.accumulator).await.is_err() {
+        if tokio::time::timeout_at(forwarding_deadline, &mut stream.accumulator).await.is_err() {
             stream.accumulator.abort();
             let _ = (&mut stream.accumulator).await;
         }
@@ -822,6 +835,7 @@ fn preview(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::Notify;

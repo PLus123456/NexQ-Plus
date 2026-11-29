@@ -9,14 +9,11 @@
 
 use async_trait::async_trait;
 use serde::Deserialize;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
 use tauri::AppHandle;
 use tokio::sync::mpsc;
 
 use crate::audio::AudioChunk;
-use crate::stt::cloud_http::{self, BatchStatus, BatchTiming};
+use crate::stt::cloud_http::{self, BatchStatus, BatchTasks, BatchTiming, BATCH_PLACEHOLDER};
 use crate::stt::provider::{STTProvider, STTProviderType, TranscriptResult};
 
 /// Target segment duration in seconds before sending a batch to the API.
@@ -44,15 +41,16 @@ pub struct AzureSpeechSTT {
     subscription_key: String,
     region: String,
     language: String,
-    is_streaming: bool,
     result_tx: Option<mpsc::Sender<TranscriptResult>>,
-    stop_flag: Arc<AtomicBool>,
+    batches: BatchTasks,
     status: BatchStatus,
     /// Accumulated PCM samples for the current segment.
     audio_buffer: Vec<i16>,
     buffer_timing: BatchTiming,
     /// Total samples needed before sending (~5 seconds at 16 kHz).
     segment_sample_threshold: usize,
+    #[cfg(test)]
+    pub(super) transcriptions_url: Option<String>,
 }
 
 impl AzureSpeechSTT {
@@ -61,13 +59,14 @@ impl AzureSpeechSTT {
             subscription_key: String::new(),
             region: "eastus".to_string(),
             language: "en-US".to_string(),
-            is_streaming: false,
             result_tx: None,
-            stop_flag: Arc::new(AtomicBool::new(false)),
+            batches: BatchTasks::default(),
             status: BatchStatus::default(),
             audio_buffer: Vec::new(),
             buffer_timing: BatchTiming::default(),
             segment_sample_threshold: (SAMPLE_RATE as f32 * SEGMENT_DURATION_SECS) as usize,
+            #[cfg(test)]
+            transcriptions_url: None,
         }
     }
 
@@ -114,10 +113,33 @@ impl AzureSpeechSTT {
 
     /// Build the Azure REST endpoint URL.
     fn build_endpoint_url(&self) -> String {
+        #[cfg(test)]
+        if let Some(url) = &self.transcriptions_url {
+            return url.clone();
+        }
         format!(
             "https://{}.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1",
             self.region
         )
+    }
+
+    fn spawn_segment(&mut self, samples: Vec<i16>, timing: BatchTiming) {
+        let Some(result_tx) = self.result_tx.clone() else { return };
+        let subscription_key = self.subscription_key.clone();
+        let endpoint_url = self.build_endpoint_url();
+        let language = self.language.clone();
+        let status = self.status.clone();
+        self.batches.spawn(result_tx, async move {
+            Self::transcribe_segment(
+                &subscription_key,
+                &endpoint_url,
+                samples,
+                timing,
+                &language,
+                status,
+            )
+            .await
+        });
     }
 
     /// Encode accumulated PCM i16 samples as a WAV byte buffer (16-bit mono 16 kHz).
@@ -151,19 +173,18 @@ impl AzureSpeechSTT {
         buf
     }
 
-    /// Send accumulated audio to the Azure Speech API and emit the result.
-    async fn send_segment(
+    /// Send accumulated audio to the Azure Speech API and return the result.
+    async fn transcribe_segment(
         subscription_key: &str,
         endpoint_url: &str,
         samples: Vec<i16>,
         timing: BatchTiming,
         language: &str,
-        result_tx: mpsc::Sender<TranscriptResult>,
         status: BatchStatus,
-    ) {
+    ) -> Option<TranscriptResult> {
         let wav_data = Self::encode_wav(&samples);
 
-        let Ok(client) = cloud_http::client() else { return };
+        let client = cloud_http::client().ok()?;
         let response = client
             .post(endpoint_url)
             .query(&[("language", language), ("format", "simple")])
@@ -179,16 +200,24 @@ impl AzureSpeechSTT {
                 if resp.status().is_success() {
                     match resp.json::<AzureRecognitionResult>().await {
                         Ok(azure_resp) => {
-                            let status = azure_resp
+                            let recognition_status = azure_resp
                                 .recognition_status
                                 .as_deref()
                                 .unwrap_or("");
+                            if matches!(
+                                recognition_status,
+                                "Success" | "NoMatch" | "InitialSilenceTimeout" | "BabbleTimeout"
+                            ) {
+                                status.succeeded();
+                            } else {
+                                status.failed("azure_speech");
+                            }
 
-                            if status == "Success" {
+                            if recognition_status == "Success" {
                                 if let Some(text) = azure_resp.display_text {
                                     let text = text.trim().to_string();
                                     if !text.is_empty() {
-                                        let result = TranscriptResult {
+                                        return Some(TranscriptResult {
                                             text,
                                             is_final: true,
                                             confidence: 0.90,
@@ -199,20 +228,20 @@ impl AzureSpeechSTT {
                                             duration_ms: Some(timing.duration_ms()),
                                             speaker_tag: None,
                                             turn: None,
-                                        };
-                                        let _ = result_tx.send(result).await;
+                                        });
                                     }
                                 }
-                            } else if status == "NoMatch" {
+                            } else if recognition_status == "NoMatch" {
                                 log::debug!("AzureSpeechSTT: No speech recognized in segment");
                             } else {
                                 log::warn!(
                                     "AzureSpeechSTT: Recognition status: {}",
-                                    status
+                                    recognition_status
                                 );
                             }
                         }
                         Err(e) => {
+                            status.failed("azure_speech");
                             log::error!("AzureSpeechSTT: Failed to parse response: {}", e);
                         }
                     }
@@ -228,9 +257,11 @@ impl AzureSpeechSTT {
                 }
             }
             Err(e) => {
+                status.failed("azure_speech");
                 log::error!("AzureSpeechSTT: Request failed: {}", e);
             }
         }
+        None
     }
 }
 
@@ -248,7 +279,7 @@ impl STTProvider for AzureSpeechSTT {
         &mut self,
         result_tx: mpsc::Sender<TranscriptResult>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        if self.is_streaming {
+        if self.result_tx.is_some() {
             return Err("Stream already active".into());
         }
 
@@ -269,8 +300,6 @@ impl STTProvider for AzureSpeechSTT {
         );
 
         self.result_tx = Some(result_tx);
-        self.is_streaming = true;
-        self.stop_flag.store(false, Ordering::SeqCst);
         self.status.reset();
         self.audio_buffer.clear();
 
@@ -282,7 +311,8 @@ impl STTProvider for AzureSpeechSTT {
         &mut self,
         chunk: AudioChunk,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        if !self.is_streaming || self.stop_flag.load(Ordering::SeqCst) || chunk.pcm_data.is_empty() {
+        let Some(result_tx) = &self.result_tx else { return Ok(()) };
+        if chunk.pcm_data.is_empty() {
             return Ok(());
         }
 
@@ -303,76 +333,39 @@ impl STTProvider for AzureSpeechSTT {
             let segment = std::mem::take(&mut self.audio_buffer);
             let timing = self.buffer_timing;
 
-            if let Some(ref tx) = self.result_tx {
-                // Send an interim result to indicate processing
-                let interim = TranscriptResult {
-                    text: "[transcribing...]".to_string(),
-                    is_final: false,
-                    confidence: 0.0,
-                    timestamp_ms: timing.start_ms,
-                    speaker: None,
-                    language: Some(self.language.clone()),
-                    segment_id: None,
-                    duration_ms: Some(timing.duration_ms()),
-                    speaker_tag: None,
-                    turn: None,
-                };
-                let _ = tx.send(interim).await;
-
-                // Spawn the API call
-                let subscription_key = self.subscription_key.clone();
-                let endpoint_url = self.build_endpoint_url();
-                let language = self.language.clone();
-                let result_tx = tx.clone();
-                let status = self.status.clone();
-                tokio::spawn(async move {
-                    Self::send_segment(
-                        &subscription_key,
-                        &endpoint_url,
-                        segment,
-                        timing,
-                        &language,
-                        result_tx,
-                        status,
-                    )
-                    .await;
-                });
-            }
+            let interim = TranscriptResult {
+                text: BATCH_PLACEHOLDER.to_string(),
+                is_final: false,
+                confidence: 0.0,
+                timestamp_ms: timing.start_ms,
+                speaker: None,
+                language: Some(self.language.clone()),
+                segment_id: None,
+                duration_ms: Some(timing.duration_ms()),
+                speaker_tag: None,
+                turn: None,
+            };
+            let _ = result_tx.send(interim).await;
+            self.spawn_segment(segment, timing);
         }
 
         Ok(())
     }
 
     async fn stop_stream(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        if !self.is_streaming {
+        if self.result_tx.is_none() {
             return Ok(());
         }
 
         log::info!("AzureSpeechSTT: Stopping stream");
 
-        self.stop_flag.store(true, Ordering::SeqCst);
-
-        // Flush remaining audio buffer
         if !self.audio_buffer.is_empty() {
             let segment = std::mem::take(&mut self.audio_buffer);
-            if let Some(ref tx) = self.result_tx {
-                let endpoint_url = self.build_endpoint_url();
-                let final_batch = Self::send_segment(
-                    &self.subscription_key,
-                    &endpoint_url,
-                    segment,
-                    self.buffer_timing,
-                    &self.language,
-                    tx.clone(),
-                    self.status.clone(),
-                );
-                // Allow a little extra time for handing the final transcript to the receiver.
-                let _ = tokio::time::timeout(cloud_http::REQUEST_TIMEOUT + Duration::from_millis(500), final_batch).await;
-            }
+            self.spawn_segment(segment, self.buffer_timing);
         }
 
-        self.is_streaming = false;
         self.result_tx = None;
+        std::mem::take(&mut self.batches).finish("Azure Speech").await;
 
         log::info!("AzureSpeechSTT: Stream stopped");
         Ok(())
@@ -435,6 +428,6 @@ mod tests {
         let (result_tx, _) = mpsc::channel(8);
         let error = provider.start_stream(result_tx).await.unwrap_err();
         assert!(error.to_string().contains("requires a specific recognition language"));
-        assert!(!provider.is_streaming);
+        assert!(provider.result_tx.is_none());
     }
 }

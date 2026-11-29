@@ -18,6 +18,7 @@
 // - the paragraph already spans MAX_PARAGRAPH_MS (so long monologues still
 //   get fresh timestamps).
 
+use super::cloud_http::BATCH_PLACEHOLDER;
 use super::provider::{TranscriptResult, TurnSignal};
 
 /// A paragraph that already spans this long ends at the next final.
@@ -253,6 +254,12 @@ impl SegmentAccumulator {
         };
         if shown.id != format!("acc_{}", self.segment_counter + 1) {
             return self.flush();
+        }
+        if shown.text == BATCH_PLACEHOLDER {
+            let previous = self.flush();
+            self.segment_counter += 1;
+            self.interim_new_line = None;
+            return previous;
         }
         self.segment_counter += 1;
         shown.is_final = true;
@@ -502,6 +509,24 @@ mod tests {
         // The next provider's first final is a line of its own, not a rewrite of the old one.
         let next = a.feed_result(fin("buenos dias", T0 + 5_000, Some(500), None));
         assert_eq!((next[0].id.as_str(), next[0].text.as_str()), ("acc_2", "buenos dias"));
+    }
+
+    #[test]
+    fn closing_a_line_drops_a_batch_placeholder() {
+        let mut a = acc();
+        a.feed_result(interim(BATCH_PLACEHOLDER, T0));
+        assert!(a.close_line().is_none());
+        let next = a.feed_result(fin("Next provider.", T0 + 5_000, Some(500), None));
+        assert_eq!(next[0].id, "acc_2");
+    }
+
+    #[test]
+    fn closing_after_a_batch_placeholder_keeps_prior_final_words() {
+        let mut a = acc();
+        a.feed_result(fin("Earlier speech.", T0, Some(500), None));
+        a.feed_result(interim(BATCH_PLACEHOLDER, T0 + 4_000));
+        let closed = a.close_line().unwrap();
+        assert_eq!((closed.id.as_str(), closed.text.as_str()), ("acc_1", "Earlier speech."));
     }
 
     #[test]

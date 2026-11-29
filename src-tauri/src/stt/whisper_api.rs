@@ -6,13 +6,11 @@
 
 use async_trait::async_trait;
 use serde::Deserialize;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use tauri::AppHandle;
 use tokio::sync::mpsc;
 
 use crate::audio::AudioChunk;
-use crate::stt::cloud_http::{self, BatchStatus, BatchTiming};
+use crate::stt::cloud_http::{self, BatchStatus, BatchTasks, BatchTiming, BATCH_PLACEHOLDER};
 use crate::stt::provider::{STTProvider, STTProviderType, TranscriptResult};
 
 /// Target segment duration in seconds before sending a batch to the API.
@@ -20,6 +18,7 @@ const SEGMENT_DURATION_SECS: f32 = 5.0;
 
 /// Sample rate expected by the audio pipeline (16 kHz mono).
 const SAMPLE_RATE: u32 = 16000;
+const TRANSCRIPTIONS_URL: &str = "https://api.openai.com/v1/audio/transcriptions";
 
 /// OpenAI Whisper transcription API response.
 #[derive(Debug, Deserialize)]
@@ -34,15 +33,16 @@ struct WhisperResponse {
 pub struct WhisperApiSTT {
     api_key: String,
     language: String,
-    is_streaming: bool,
     result_tx: Option<mpsc::Sender<TranscriptResult>>,
-    stop_flag: Arc<AtomicBool>,
+    batches: BatchTasks,
     status: BatchStatus,
     /// Accumulated PCM samples for the current segment.
     audio_buffer: Vec<i16>,
     buffer_timing: BatchTiming,
     /// Total samples needed before sending (~5 seconds at 16 kHz).
     segment_sample_threshold: usize,
+    #[cfg(test)]
+    pub(super) transcriptions_url: Option<String>,
 }
 
 impl WhisperApiSTT {
@@ -50,13 +50,14 @@ impl WhisperApiSTT {
         Self {
             api_key: String::new(),
             language: "en".to_string(),
-            is_streaming: false,
             result_tx: None,
-            stop_flag: Arc::new(AtomicBool::new(false)),
+            batches: BatchTasks::default(),
             status: BatchStatus::default(),
             audio_buffer: Vec::new(),
             buffer_timing: BatchTiming::default(),
             segment_sample_threshold: (SAMPLE_RATE as f32 * SEGMENT_DURATION_SECS) as usize,
+            #[cfg(test)]
+            transcriptions_url: None,
         }
     }
 
@@ -75,6 +76,26 @@ impl WhisperApiSTT {
 
     pub(crate) fn set_status_context(&mut self, app: AppHandle, party: &str) {
         self.status = BatchStatus::new(Some(app), party);
+    }
+
+    fn transcription_url(&self) -> &str {
+        #[cfg(test)]
+        if let Some(url) = &self.transcriptions_url {
+            return url;
+        }
+        TRANSCRIPTIONS_URL
+    }
+
+    fn spawn_segment(&mut self, samples: Vec<i16>, timing: BatchTiming) {
+        let Some(result_tx) = self.result_tx.clone() else { return };
+        let api_key = self.api_key.clone();
+        let endpoint_url = self.transcription_url().to_owned();
+        let language = self.language.clone();
+        let status = self.status.clone();
+        self.batches.spawn(result_tx, async move {
+            Self::transcribe_segment(&api_key, &endpoint_url, &language, samples, timing, status)
+                .await
+        });
     }
 
     /// Encode accumulated PCM i16 samples as a WAV byte buffer (16-bit mono 16 kHz).
@@ -108,18 +129,18 @@ impl WhisperApiSTT {
         buf
     }
 
-    /// Send accumulated audio to the Whisper API and emit the result.
-    async fn send_segment(
+    /// Send accumulated audio to the Whisper API and return the result.
+    async fn transcribe_segment(
         api_key: &str,
+        endpoint_url: &str,
         language: &str,
         samples: Vec<i16>,
         timing: BatchTiming,
-        result_tx: mpsc::Sender<TranscriptResult>,
         status: BatchStatus,
-    ) {
+    ) -> Option<TranscriptResult> {
         let wav_data = Self::encode_wav(&samples);
 
-        let Ok(client) = cloud_http::client() else { return };
+        let client = cloud_http::client().ok()?;
         let file_part = reqwest::multipart::Part::bytes(wav_data)
             .file_name("audio.wav")
             .mime_str("audio/wav")
@@ -140,7 +161,7 @@ impl WhisperApiSTT {
         }
 
         let response = client
-            .post("https://api.openai.com/v1/audio/transcriptions")
+            .post(endpoint_url)
             .bearer_auth(api_key)
             .multipart(form)
             .send()
@@ -151,10 +172,11 @@ impl WhisperApiSTT {
                 if resp.status().is_success() {
                     match resp.json::<WhisperResponse>().await {
                         Ok(whisper_resp) => {
+                            status.succeeded();
                             if let Some(text) = whisper_resp.text {
                                 let text = text.trim().to_string();
                                 if !text.is_empty() {
-                                    let result = TranscriptResult {
+                                    return Some(TranscriptResult {
                                         text,
                                         is_final: true,
                                         confidence: 0.95, // Whisper doesn't return confidence
@@ -165,12 +187,12 @@ impl WhisperApiSTT {
                                         duration_ms: Some(timing.duration_ms()),
                                         speaker_tag: None,
                                         turn: None,
-                                    };
-                                    let _ = result_tx.send(result).await;
+                                    });
                                 }
                             }
                         }
                         Err(e) => {
+                            status.failed("whisper_api");
                             log::error!("WhisperApiSTT: Failed to parse response: {}", e);
                         }
                     }
@@ -186,9 +208,11 @@ impl WhisperApiSTT {
                 }
             }
             Err(e) => {
+                status.failed("whisper_api");
                 log::error!("WhisperApiSTT: Request failed: {}", e);
             }
         }
+        None
     }
 }
 
@@ -206,7 +230,7 @@ impl STTProvider for WhisperApiSTT {
         &mut self,
         result_tx: mpsc::Sender<TranscriptResult>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        if self.is_streaming {
+        if self.result_tx.is_some() {
             return Err("Stream already active".into());
         }
 
@@ -221,8 +245,6 @@ impl STTProvider for WhisperApiSTT {
         );
 
         self.result_tx = Some(result_tx);
-        self.is_streaming = true;
-        self.stop_flag.store(false, Ordering::SeqCst);
         self.status.reset();
         self.audio_buffer.clear();
 
@@ -234,7 +256,8 @@ impl STTProvider for WhisperApiSTT {
         &mut self,
         chunk: AudioChunk,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        if !self.is_streaming || self.stop_flag.load(Ordering::SeqCst) || chunk.pcm_data.is_empty() {
+        let Some(result_tx) = &self.result_tx else { return Ok(()) };
+        if chunk.pcm_data.is_empty() {
             return Ok(());
         }
 
@@ -255,65 +278,39 @@ impl STTProvider for WhisperApiSTT {
             let segment = std::mem::take(&mut self.audio_buffer);
             let timing = self.buffer_timing;
 
-            if let Some(ref tx) = self.result_tx {
-                // Send an interim result to indicate processing
-                let interim = TranscriptResult {
-                    text: "[transcribing...]".to_string(),
-                    is_final: false,
-                    confidence: 0.0,
-                    timestamp_ms: timing.start_ms,
-                    speaker: None,
-                    language: crate::stt::provider::reported_language(&self.language),
-                    segment_id: None,
-                    duration_ms: Some(timing.duration_ms()),
-                    speaker_tag: None,
-                    turn: None,
-                };
-                let _ = tx.send(interim).await;
-
-                // Spawn the API call so it doesn't block audio feeding
-                let api_key = self.api_key.clone();
-                let language = self.language.clone();
-                let result_tx = tx.clone();
-                let status = self.status.clone();
-                tokio::spawn(async move {
-                    Self::send_segment(&api_key, &language, segment, timing, result_tx, status)
-                        .await;
-                });
-            }
+            let interim = TranscriptResult {
+                text: BATCH_PLACEHOLDER.to_string(),
+                is_final: false,
+                confidence: 0.0,
+                timestamp_ms: timing.start_ms,
+                speaker: None,
+                language: crate::stt::provider::reported_language(&self.language),
+                segment_id: None,
+                duration_ms: Some(timing.duration_ms()),
+                speaker_tag: None,
+                turn: None,
+            };
+            let _ = result_tx.send(interim).await;
+            self.spawn_segment(segment, timing);
         }
 
         Ok(())
     }
 
     async fn stop_stream(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        if !self.is_streaming {
+        if self.result_tx.is_none() {
             return Ok(());
         }
 
         log::info!("WhisperApiSTT: Stopping stream");
 
-        self.stop_flag.store(true, Ordering::SeqCst);
-
-        // Flush any remaining audio buffer
         if !self.audio_buffer.is_empty() {
             let segment = std::mem::take(&mut self.audio_buffer);
-            let timing = self.buffer_timing;
-
-            if let Some(ref tx) = self.result_tx {
-                let api_key = self.api_key.clone();
-                let language = self.language.clone();
-                let result_tx = tx.clone();
-                let status = self.status.clone();
-                tokio::spawn(async move {
-                    Self::send_segment(&api_key, &language, segment, timing, result_tx, status)
-                        .await;
-                });
-            }
+            self.spawn_segment(segment, self.buffer_timing);
         }
 
-        self.is_streaming = false;
         self.result_tx = None;
+        std::mem::take(&mut self.batches).finish("Whisper API").await;
 
         log::info!("WhisperApiSTT: Stream stopped");
         Ok(())
