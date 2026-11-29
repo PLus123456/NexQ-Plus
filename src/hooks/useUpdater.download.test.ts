@@ -2,6 +2,7 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const listeners = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>());
+const downloadUpdate = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/event", () => ({
   listen: async (name: string, handler: (event: { payload: unknown }) => void) => {
     listeners.set(name, handler);
@@ -17,10 +18,12 @@ vi.mock("@tauri-apps/plugin-store", () => ({
 }));
 vi.mock("../lib/ipc", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/ipc")>()),
+  checkForUpdate: async () => update,
+  downloadUpdate: () => downloadUpdate(),
   getPendingUpdate: async () => null,
 }));
 
-import { useUpdater } from "./useUpdater";
+import { downloadUpdateNow, refreshReadyUpdate, useUpdater } from "./useUpdater";
 import { useUpdaterStore } from "../stores/updaterStore";
 
 const state = useUpdaterStore.getState;
@@ -35,6 +38,7 @@ function broadcast(name: string, payload: unknown) {
 describe("update downloads in the overlay window", () => {
   beforeEach(() => {
     listeners.clear();
+    downloadUpdate.mockReset();
     state().reset();
   });
 
@@ -67,5 +71,31 @@ describe("update downloads in the overlay window", () => {
     expect(state()).toMatchObject({ phase: "ready", version: "2.41.4", refresh: "downloading", refreshVersion: update.version });
     broadcast("update_download_failed", { message: "Timed out" });
     expect(state()).toMatchObject({ phase: "ready", version: "2.41.4", refresh: "idle" });
+  });
+
+  it.each(["download", "replace"] as const)("ignores an old %s reply after a new download begins", async (mode) => {
+    if (mode === "replace") state().setReady("2.41.4");
+    let rejectPrevious: (error: string) => void = () => {};
+    downloadUpdate.mockReturnValue(new Promise((_, reject) => { rejectPrevious = reject; }));
+    renderHook(() => useUpdater());
+    await waitFor(() => expect(listeners.has("update_download_failed")).toBe(true));
+
+    const previous = mode === "download" ? downloadUpdateNow() : refreshReadyUpdate({ explicit: true });
+    await waitFor(() => expect(downloadUpdate).toHaveBeenCalledTimes(1));
+    broadcast("update_download_started", update);
+    broadcast("update_download_failed", { message: "Timed out" });
+    const next = { ...update, version: "2.43.0" };
+    broadcast("update_download_started", next);
+
+    await act(async () => {
+      rejectPrevious("Timed out");
+      await previous;
+    });
+
+    if (mode === "download") {
+      expect(state()).toMatchObject({ phase: "downloading", version: next.version });
+    } else {
+      expect(state()).toMatchObject({ phase: "ready", refresh: "downloading", refreshVersion: next.version });
+    }
   });
 });

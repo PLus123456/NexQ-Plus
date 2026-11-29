@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::audio::AudioCaptureManager;
-use crate::commands::updater_commands::{quit_pending, PendingUpdate};
+use crate::commands::updater_commands::{quit_pending, PendingUpdate, UpdateDownloadSlot};
 use crate::context::ContextManager;
 use crate::tray::TrayManager;
 use crate::credentials::CredentialManager;
@@ -113,8 +113,8 @@ pub struct AppState {
     pub gemini_cache: GeminiCache,
     /// Downloaded update waiting to be installed (on Restart or on quit).
     pub pending_update: Arc<Mutex<Option<PendingUpdate>>>,
-    /// Allows one update download at a time.
-    pub update_download: tokio::sync::Mutex<()>,
+    /// Allows one update download at a time and orders its result events.
+    pub(crate) update_download: UpdateDownloadSlot,
     /// Serializes meeting start, end, deletion admission, and update installation.
     pub meeting_lifecycle: tokio::sync::Mutex<()>,
     /// True between `start_meeting` and `end_meeting`. Updates never install
@@ -225,7 +225,7 @@ impl AppState {
             tray_manager: Arc::new(Mutex::new(None)),
             gemini_cache: GeminiCache::default(),
             pending_update: Arc::new(Mutex::new(None)),
-            update_download: tokio::sync::Mutex::new(()),
+            update_download: UpdateDownloadSlot::default(),
             meeting_lifecycle: tokio::sync::Mutex::new(()),
             meeting_active: Arc::new(AtomicBool::new(false)),
             recording_jobs: Arc::new(AtomicUsize::new(0)),

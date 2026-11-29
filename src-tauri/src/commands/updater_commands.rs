@@ -11,6 +11,7 @@ use crate::state::AppState;
 
 mod download;
 use download::{download_with_timeout, with_download_slot};
+pub(crate) use download::UpdateDownloadSlot;
 
 /// Plugin-store file and keys for the updater preferences ("Automatic updates",
 /// "Skip this version"). Written by the frontend (`useUpdater`); read at quit.
@@ -120,15 +121,12 @@ pub async fn download_update(
 ) -> Result<UpdateInfo, String> {
     with_download_slot(
         &state.update_download,
-        async {
-            let result = download_into_pending(&app, &state).await;
-            match &result {
-                Ok(info) => {
-                    let _ = app.emit("update_downloaded", info);
-                }
-                Err(message) => report_download_failure(&app, message),
+        download_into_pending(&app, &state),
+        |result| match result {
+            Ok(info) => {
+                let _ = app.emit("update_downloaded", info);
             }
-            result
+            Err(message) => report_download_failure(&app, message),
         },
         || report_download_failure(&app, "Downloading the update was cancelled"),
     )

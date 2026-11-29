@@ -55,6 +55,9 @@ export { MEETING_END_TIMEOUT_MS };
 export const UPDATE_CHECK_LIMIT_MS = 35_000;
 const DOWNLOAD_ALREADY_IN_PROGRESS = "An update download is already in progress";
 
+// A result event may arrive before the IPC response for the same download.
+let receivedDownloadResults = 0;
+
 export { RELEASES_URL };
 
 export function releaseNotesUrl(version: string): string {
@@ -165,12 +168,13 @@ export async function refreshReadyUpdate(opts?: { explicit?: boolean }): Promise
   if (phase !== "ready" || refresh !== "idle") return;
 
   setRefresh("checking");
+  const resultsBeforeRequest = receivedDownloadResults;
   let requestedDownload = false;
   let joinedDownload = false;
   try {
     const found = await withinLimit(checkForUpdate(), UPDATE_CHECK_LIMIT_MS);
     const { refresh, version, skippedVersion, autoUpdate } = useUpdaterStore.getState();
-    if (refresh !== "checking") return;
+    if (refresh !== "checking" || resultsBeforeRequest !== receivedDownloadResults) return;
     if (!found || !version || compareVersions(found.version, version) <= 0) return;
     if (found.version === skippedVersion) return;
     if (!autoUpdate && !opts?.explicit) return;
@@ -178,12 +182,15 @@ export async function refreshReadyUpdate(opts?: { explicit?: boolean }): Promise
     setRefresh("downloading", found.version);
     requestedDownload = true;
     const info = await downloadUpdate();
-    useUpdaterStore.getState().setReady(info.version, info.body);
+    if (resultsBeforeRequest === receivedDownloadResults) {
+      useUpdaterStore.getState().setReady(info.version, info.body);
+    }
   } catch (err) {
     joinedDownload = errorMessage(err) === DOWNLOAD_ALREADY_IN_PROGRESS;
     if (!joinedDownload) console.warn("[updater] Keeping the downloaded update:", err);
   } finally {
-    if (!joinedDownload && (requestedDownload || useUpdaterStore.getState().refresh === "checking")) {
+    if (resultsBeforeRequest === receivedDownloadResults && !joinedDownload
+      && (requestedDownload || useUpdaterStore.getState().refresh === "checking")) {
       setRefresh("idle");
     }
   }
@@ -210,13 +217,18 @@ export async function downloadUpdateNow(opts?: { explicit?: boolean }): Promise<
     await broadcastPrefs();
   }
 
+  const resultsBeforeRequest = receivedDownloadResults;
   startDownload();
   try {
     const info = await downloadUpdate();
-    useUpdaterStore.getState().setReady(info.version, info.body, opts);
+    if (resultsBeforeRequest === receivedDownloadResults) {
+      useUpdaterStore.getState().setReady(info.version, info.body, opts);
+    }
   } catch (err) {
     const message = errorMessage(err);
-    if (message !== DOWNLOAD_ALREADY_IN_PROGRESS) useUpdaterStore.getState().failDownload(message);
+    if (resultsBeforeRequest === receivedDownloadResults && message !== DOWNLOAD_ALREADY_IN_PROGRESS) {
+      useUpdaterStore.getState().failDownload(message);
+    }
   }
 }
 
@@ -334,12 +346,14 @@ export function useUpdater(): void {
 
     // Downloads may be started from any window (e.g. About in the overlay).
     onUpdateDownloaded((info) => {
+      receivedDownloadResults += 1;
       const updater = useUpdaterStore.getState();
       updater.setReady(info.version, info.body);
       updater.setRefresh("idle");
     }).then(keep);
 
     onUpdateDownloadFailed((e) => {
+      receivedDownloadResults += 1;
       const updater = useUpdaterStore.getState();
       if (updater.phase === "downloading") updater.failDownload(e.message);
       updater.setRefresh("idle");
