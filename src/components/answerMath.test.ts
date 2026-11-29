@@ -52,6 +52,8 @@ describe("prepareMath", () => {
     ["答案是$2\\sqrt{2}$，即$x$的值。", "答案是$$2\\sqrt{2}$$，即$$x$$的值。"],
     ["$2\\pi$/$T$", "$$2\\pi$$/$$T$$"],
     ["系数为$2_{ij}$，记作$x$。", "系数为$$2_{ij}$$，记作$$x$$。"],
+    ["面积为$2 cm^2$，令$x$。", "面积为$$2 cm^2$$，令$$x$$。"],
+    ["系数为$2 unit \\sqrt{3}$，记作$x$。", "系数为$$2 unit \\sqrt{3}$$，记作$$x$$。"],
   ])("normalizes each formula in %s", (input, output) => {
     expect(prepareMath(input)).toBe(output);
   });
@@ -61,6 +63,7 @@ describe("prepareMath", () => {
     ["$100 万元，公式$x$", "$100 万元，公式$$x$$"],
     ["价格为$100 万元（_原价_），公式$x$。", "价格为$100 万元（_原价_），公式$$x$$。"],
     ["Price is $100 in pkg_name, formula$x$.", "Price is $100 in pkg_name, formula$$x$$."],
+    ["Price is $100 pkg_name, formula$x$.", "Price is $100 pkg_name, formula$$x$$."],
   ])("leaves the amount in %s as text", (input, output) => {
     expect(prepareMath(input)).toBe(output);
   });

@@ -31,8 +31,9 @@ const ATX_HEADING = /^#{1,6}(?:[ \t]|$)/;
 const SETEXT_UNDERLINE = /^(?:=+|-+)[ \t]*$/;
 // A price followed by ordinary words can run right up to a second opener
 // when the formula sits in parentheses or follows text without spaces.
-const PRICE_BEFORE_PROSE = /^\d+(?:[,.]\d+)*(?:[\t \p{P}]+\p{L}{2}|[\t \p{P}]*[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])/u;
+const PRICE_BEFORE_PROSE = /^\d+(?:[,.]\d+)*(?:[\t \p{P}]+\p{L}{2}|[\t \p{P}]*[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])[\p{L}\p{M}\p{N}]*/u;
 const TEX_SYNTAX = /[\\^_{}]/;
+const TEX_AFTER_FIRST_TERM = /^[\t ]*(?:\\[A-Za-z]|\^|_[\t ]*\{)/;
 
 type Container = { kind: "quote" } | { kind: "list"; indent: number };
 
@@ -440,10 +441,11 @@ function convertText(text: string): string {
       // A single `$`: math only by Pandoc's rule, so amounts of money stay text.
       const close = findDollarCloser(text, i, end);
       const tex = close === -1 ? "" : text.slice(i + 1, close);
-      // TeX can look like punctuation followed by prose, as in 2\pi.
-      // Once ordinary words begin, later Markdown punctuation is just text.
+      // A leading command (2\pi) or an exponent on a unit (2 cm^2)
+      // can look like a price with prose. Inspect the first term and its syntax.
       const pricePrefix = PRICE_BEFORE_PROSE.exec(tex)?.[0];
-      const startsNewFormula = close !== -1 && pricePrefix !== undefined && !TEX_SYNTAX.test(pricePrefix) &&
+      const startsNewFormula = close !== -1 && pricePrefix !== undefined &&
+        !TEX_SYNTAX.test(pricePrefix) && !TEX_AFTER_FIRST_TERM.test(tex.slice(pricePrefix.length)) &&
         findDollarCloser(text, close, end) !== -1;
       if (close === -1 || startsNewFormula) {
         out += "$";
