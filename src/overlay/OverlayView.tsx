@@ -24,7 +24,7 @@ import { BookmarkToast } from "./BookmarkToast";
 import { BookmarkPanel } from "./BookmarkPanel";
 import { useBookmarkHotkey } from "../hooks/useBookmarkHotkey";
 import { useMeetingShortcuts } from "../hooks/useMeetingShortcuts";
-import { useConfigStore } from "../stores/configStore";
+import { selectRecordingEnabled, useConfigStore } from "../stores/configStore";
 import { useSpeakerDetection } from "../hooks/useSpeakerDetection";
 import { useTopicDetection } from "../hooks/useTopicDetection";
 import { useNoTranscriptWarning } from "../hooks/useNoTranscriptWarning";
@@ -63,7 +63,7 @@ export function OverlayView() {
   const { t } = useT(["translation", "overlay"]);
   const activeMeeting = useMeetingStore((s) => s.activeMeeting);
   const elapsedMs = useMeetingStore((s) => s.elapsedMs);
-  const recordingEnabled = useConfigStore((s) => s.recordingEnabled);
+  const recordingEnabled = useConfigStore(selectRecordingEnabled);
   const audioMode = useMeetingStore((s) => s.audioMode);
   const endMeetingFlow = useMeetingStore((s) => s.endMeetingFlow);
   const setCurrentView = useMeetingStore((s) => s.setCurrentView);

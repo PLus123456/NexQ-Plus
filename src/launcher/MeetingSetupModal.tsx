@@ -1,6 +1,6 @@
 import { useState, useCallback, useEffect, useRef } from "react";
 import { useT } from "../i18n";
-import { useConfigStore } from "../stores/configStore";
+import { selectRecordingEnabled, useConfigStore } from "../stores/configStore";
 import { setRecordingEnabled } from "../lib/ipc";
 import { scenarioDescription, scenarioName } from "../lib/scenarios";
 import { useMeetingScenarios, useScenarioStore } from "../stores/scenarioStore";
@@ -27,7 +27,7 @@ export function MeetingSetupModal({ open, onStart, onCancel }: MeetingSetupModal
   const { t } = useT(["launcher", "common"]);
   const rememberedSetup = useConfigStore((s) => s.rememberedMeetingSetup);
   const setRememberedMeetingSetup = useConfigStore((s) => s.setRememberedMeetingSetup);
-  const recordingEnabled = useConfigStore((s) => s.recordingEnabled);
+  const recordingEnabled = useConfigStore(selectRecordingEnabled);
   const setRecordingEnabledStore = useConfigStore((s) => s.setRecordingEnabled);
 
   // Local state — initialise from remembered or defaults

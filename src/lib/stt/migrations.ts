@@ -71,10 +71,10 @@ export function migrateSttConfig(input: SttMigrationInput): SttMigrationResult {
     config = { ...input.meetingAudioConfig, you: { ...input.meetingAudioConfig.you }, them: { ...input.meetingAudioConfig.them } };
   } else {
     config = defaultMeetingAudioConfig(input.platform, language);
+    config.recording_enabled = input.recordingEnabled ?? false;
     if (input.micDeviceId || input.systemDeviceId) {
       config.you.device_id = input.micDeviceId ?? "default";
       config.them.device_id = input.systemDeviceId ?? "default";
-      config.recording_enabled = input.recordingEnabled ?? false;
       notes.push("built meetingAudioConfig from the legacy device fields");
     } else {
       notes.push("created the default meetingAudioConfig");

@@ -281,7 +281,7 @@ const SYNCED_CONFIG_KEYS = [
   "contextStrategy", "whisperDualPass", "whisperUseGpu", "firstRunCompleted", "contextScopeSticky",
   "autoTrigger", "autoSummary", "contextWindowSeconds", "startOnLogin", "dataDirectory", "hotkeys",
   "diarizationEnabled", "echoCancellation", "pauseThresholdMs", "confidenceThreshold", "confidenceHighlightEnabled",
-  "recordingEnabled", "showPostMeetingTranslation", "transcriptFontSize", "translationFontSize", "transcriptTextColor",
+  "showPostMeetingTranslation", "transcriptFontSize", "translationFontSize", "transcriptTextColor",
   "translationTextColor", "aiResponseTextColor", "aiResponseFontSize", "aiResponseLineHeight", "aiResponseHPad",
   "aiResponseAlign", "overlayOpacity", "trayNotifications", "trayAutoStart", "trayStartMinimized",
   "trayAutoDetectMeeting", "trayStealthEnabled", "stealthMode", "stealthShortcut", "assistShortcut", "captureShortcut",
@@ -612,7 +612,11 @@ async function toggleMeetingMute(source: "you" | "them"): Promise<void> {
   }
 }
 
-export const useConfigStore = create<ConfigState>((set) => ({
+export function selectRecordingEnabled(state: Pick<ConfigState, "meetingAudioConfig" | "recordingEnabled">): boolean {
+  return state.meetingAudioConfig?.recording_enabled ?? state.recordingEnabled;
+}
+
+export const useConfigStore = create<ConfigState>((set, get) => ({
   theme: "dark",
   sttProvider: "windows_native",
   sttLanguage: "en-US",
@@ -816,18 +820,25 @@ export const useConfigStore = create<ConfigState>((set) => ({
     persistValue("systemDeviceId", id);
   },
   setRecordingEnabled: (enabled) => {
-    set({ recordingEnabled: enabled });
+    const current = get().meetingAudioConfig;
+    if (current) {
+      const config = { ...current, recording_enabled: enabled };
+      set({ meetingAudioConfig: config, recordingEnabled: enabled });
+      persistValue("meetingAudioConfig", config);
+    } else {
+      set({ recordingEnabled: enabled });
+    }
     persistValue("recordingEnabled", enabled);
   },
   setMeetingAudioConfig: (config) => {
-    set({ meetingAudioConfig: config });
-    persistValue("meetingAudioConfig", config);
     // Keep legacy fields in sync for backward compatibility
     set({
+      meetingAudioConfig: config,
       micDeviceId: config.you.device_id || null,
       systemDeviceId: config.them.device_id || null,
       recordingEnabled: config.recording_enabled,
     });
+    persistValue("meetingAudioConfig", config);
     persistValue("micDeviceId", config.you.device_id || null);
     persistValue("systemDeviceId", config.them.device_id || null);
     persistValue("recordingEnabled", config.recording_enabled);
@@ -1469,6 +1480,9 @@ export const useConfigStore = create<ConfigState>((set) => ({
             if (val !== undefined) set({ [key]: val });
           });
         }
+        void store.onKeyChange<boolean>("recordingEnabled", (val) => {
+          if (val != null && !get().meetingAudioConfig) set({ recordingEnabled: val });
+        });
         for (const key of CONFIG_LIST_KEYS) {
           void store.onKeyChange<ConfigState[typeof key]>(key, (val) => {
             listChanges.set(key, (listChanges.get(key) ?? 0) + 1);

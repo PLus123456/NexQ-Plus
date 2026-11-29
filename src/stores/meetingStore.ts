@@ -12,7 +12,7 @@ import {
   startCapturePerParty,
   stopCapture,
 } from "../lib/ipc";
-import { useConfigStore } from "./configStore";
+import { selectRecordingEnabled, useConfigStore } from "./configStore";
 import { useCallLogStore } from "./callLogStore";
 import { useStreamStore } from "./streamStore";
 import { useTranscriptStore } from "./transcriptStore";
@@ -275,7 +275,7 @@ export const useMeetingStore = create<MeetingState>((set, get) => ({
         useConfigStore.setState({ mutedYou: resolvedMode === "in_person", mutedThem: false });
       };
       await Promise.all([
-        setRecordingEnabled(config.recordingEnabled, meeting.id).catch((error) => {
+        setRecordingEnabled(selectRecordingEnabled(config), meeting.id).catch((error) => {
           console.warn("[meetingStore] Could not initialize recording:", error);
         }),
         initializeMute().catch((error) => console.warn("[meetingStore] Could not initialize mute settings:", error)),

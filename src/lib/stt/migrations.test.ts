@@ -48,6 +48,11 @@ describe("STT config migration", () => {
     expect(r.meetingAudioConfig.recording_enabled).toBe(true);
   });
 
+  it("keeps legacy recording enabled when both devices use their defaults", () => {
+    const r = expectIdempotent(base({ recordingEnabled: true }));
+    expect(r.meetingAudioConfig.recording_enabled).toBe(true);
+  });
+
   it("keeps Whisper.cpp: it is a live engine now (no more silent switch to Deepgram)", () => {
     const cfg = saved({ stt_provider: "whisper_cpp", local_model_id: "small", language: "en-US" },
       { stt_provider: "whisper_cpp", local_model_id: "base", language: "en-US" });

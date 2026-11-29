@@ -4,6 +4,8 @@
 // and a broadcast to every window's listeners.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { defaultMeetingAudioConfig } from "../lib/stt/migrations";
+import type { MeetingAudioConfig } from "../lib/types";
 
 const saved = vi.hoisted(() => new Map<string, unknown>());
 const keyListeners = vi.hoisted(() => [] as Array<{ key: string; cb: (v: unknown) => void }>);
@@ -172,6 +174,56 @@ describe("configStore: Deepgram and local model picks across windows", () => {
     const overlay = await openWindow();
     launcher.getState().setActiveModelForEngine("parakeet_tdt", "parakeet-v3");
     await vi.waitFor(() => expect(overlay.getState().activeModelPerEngine.parakeet_tdt).toBe("parakeet-v3"));
+  });
+});
+
+describe("configStore: meeting recording across windows", () => {
+  beforeEach(() => {
+    saved.clear();
+    keyListeners.length = 0;
+    invoke.mockClear();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each([true, false])("keeps recording set to %s when config is reloaded", async (enabled) => {
+    saved.set("meetingAudioConfig", { ...defaultMeetingAudioConfig("macos", "en-US"), recording_enabled: !enabled });
+    const launcher = await openWindow();
+
+    launcher.getState().setRecordingEnabled(enabled);
+    await vi.waitFor(() => expect(saved.get("recordingEnabled")).toBe(enabled));
+    await launcher.getState().loadConfig();
+    expect(launcher.getState().recordingEnabled).toBe(enabled);
+
+    const restarted = await openWindow();
+    expect(restarted.getState().meetingAudioConfig?.recording_enabled).toBe(enabled);
+  });
+
+  it("keeps recording when another window saves a language change", async () => {
+    const launcher = await openWindow();
+    const overlay = await openWindow();
+    launcher.getState().setRecordingEnabled(true);
+    await vi.waitFor(() => expect(overlay.getState().recordingEnabled).toBe(true));
+
+    const config = overlay.getState().meetingAudioConfig as MeetingAudioConfig;
+    overlay.getState().setMeetingAudioConfig({ ...config, them: { ...config.them, language: "zh-CN" } });
+    await vi.waitFor(() => expect(launcher.getState().meetingAudioConfig?.them.language).toBe("zh-CN"));
+
+    expect(launcher.getState().recordingEnabled).toBe(true);
+    expect(overlay.getState().meetingAudioConfig?.recording_enabled).toBe(true);
+  });
+
+  it("gives the per-party config precedence over a legacy recording key change", async () => {
+    saved.set("meetingAudioConfig", { ...defaultMeetingAudioConfig("macos", "en-US"), recording_enabled: true });
+    const launcher = await openWindow();
+
+    saved.set("recordingEnabled", false);
+    for (const { key, cb } of keyListeners) if (key === "recordingEnabled") cb(false);
+
+    expect(launcher.getState().recordingEnabled).toBe(true);
   });
 });
 
