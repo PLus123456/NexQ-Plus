@@ -494,6 +494,7 @@ fn capture_meeting_matches(state: &AppState, expected: Option<&str>) -> Result<b
 }
 
 fn capture_start_meeting(state: &AppState, expected: Option<&str>) -> Result<Option<String>, String> {
+    ensure_capture_can_start()?;
     let current = current_capture_meeting(state)?;
     if expected.is_some() && current.as_deref() != expected {
         return Err("The meeting ended before capture could start".into());
@@ -503,6 +504,13 @@ fn capture_start_meeting(state: &AppState, expected: Option<&str>) -> Result<Opt
         return Err("The meeting's capture has already stopped".into());
     }
     Ok(current)
+}
+
+fn ensure_capture_can_start() -> Result<(), String> {
+    if super::updater_commands::forced_quit_pending() {
+        return Err("NexQ is already quitting".into());
+    }
+    Ok(())
 }
 
 async fn drain_capture(
@@ -1112,6 +1120,7 @@ pub async fn start_capture_per_party(
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
+    ensure_capture_can_start()?;
     let mic = if you.is_input_device { you.device_id.clone() } else { "default".to_owned() };
     let devices = CaptureDevices { mic, system: them.device_id.clone(), system_is_input: them.is_input_device };
 
@@ -2457,6 +2466,17 @@ fn note_swapped_side(side: Side, config: &crate::audio::PartyAudioConfig, shared
     }
 }
 
+async fn finish_language_swap(
+    swap: impl std::future::Future<Output = Result<bool, String>>,
+    forced_quit: impl std::future::Future<Output = ()>,
+) -> Result<Option<bool>, String> {
+    tokio::select! {
+        biased;
+        _ = forced_quit => Ok(None),
+        outcome = swap => outcome.map(Some),
+    }
+}
+
 /// Change one side's transcription language mid-meeting by restarting only that
 /// side's speech-to-text. The other side's capture and STT, the audio levels and
 /// the recording keep running (see `audio::side_swap`).
@@ -2466,12 +2486,30 @@ fn note_swapped_side(side: Side, config: &crate::audio::PartyAudioConfig, shared
 /// Returns `true` when the side was restarted, `false` when nothing was done and
 /// the caller has to do a full `start_capture_per_party` (no capture running, the
 /// side has no Rust provider, the loop is gone, or more than this side's engine
-/// has to restart, see `swap_plan`). A new Auto-detect refusal is
+/// has to restart, see `swap_plan`). Returns `None` when forced quit interrupted
+/// the swap and released the capture lock, so the caller must skip a full restart.
+/// A new Auto-detect refusal is
 /// an error that starts with "Auto-detect doesn't work with", before anything is stopped;
 /// a new provider that fails to start is another error, after the side's old one has
 /// stopped, and the caller restarts the whole capture.
 #[command]
 pub async fn set_party_language(
+    app: AppHandle,
+    party: String,
+    config: String,
+    skip_you_stt: Option<bool>,
+    expected_meeting_id: Option<String>,
+) -> Result<Option<bool>, String> {
+    // The swap owns the capture lock. Dropping it on forced quit lets
+    // stop_capture finalize the WAV even if a provider is still reconnecting.
+    finish_language_swap(
+        swap_party_language(app, party, config, skip_you_stt, expected_meeting_id),
+        super::updater_commands::wait_for_forced_quit(),
+    )
+    .await
+}
+
+async fn swap_party_language(
     app: AppHandle,
     party: String,
     config: String,
@@ -2671,6 +2709,36 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_millis(200));
         assert!(aborts.iter().all(|task| task.is_finished()));
         assert!(tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn forced_quit_releases_the_capture_lock_during_a_language_reconnect() {
+        let state = AppState::new();
+        let (started, reconnecting) = tokio::sync::oneshot::channel();
+        let (quit, quitting) = tokio::sync::oneshot::channel();
+        let swap = finish_language_swap(
+            async {
+                let _capture_change = state.audio_tasks.lock().await;
+                started.send(()).unwrap();
+                std::future::pending::<Result<bool, String>>().await
+            },
+            async { quitting.await.unwrap() },
+        );
+        tokio::pin!(swap);
+        tokio::select! {
+            result = &mut swap => panic!("Language swap completed before quit: {result:?}"),
+            result = reconnecting => result.unwrap(),
+        }
+        assert!(state.audio_tasks.try_lock().is_err());
+
+        quit.send(()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(100), &mut swap)
+                .await
+                .expect("Quit must not wait for the STT reconnect"),
+            Ok(None)
+        );
+        assert!(state.audio_tasks.try_lock().is_ok(), "Capture stop can take the lock");
     }
 
     #[test]

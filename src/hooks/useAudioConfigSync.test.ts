@@ -216,6 +216,23 @@ it("restarts the whole capture when the replacement provider can't start", async
   expect(startCapturePerParty).toHaveBeenCalledTimes(1);
 });
 
+it("does not restart capture or apply queued edits when quit interrupts a language change", async () => {
+  let interruptSwap!: () => void;
+  vi.mocked(setPartyLanguage).mockImplementationOnce(() => new Promise((resolve) => {
+    interruptSwap = () => resolve(null);
+  }));
+  renderHook(() => useAudioConfigSync());
+
+  await change(spanishThem);
+  await change({ ...spanishThem, you: { ...spanishThem.you, language: "fr-FR" } });
+  await act(async () => interruptSwap());
+  await act(() => vi.advanceTimersByTimeAsync(300));
+
+  expect(startCapturePerParty).not.toHaveBeenCalled();
+  expect(setPartyLanguage).toHaveBeenCalledTimes(1);
+  expect(emit).not.toHaveBeenCalled();
+});
+
 it("falls back to the whole capture when the one-side restart fails, or does nothing", async () => {
   vi.mocked(startCapturePerParty).mockResolvedValue(undefined);
   vi.mocked(setPartyLanguage).mockRejectedValueOnce("Audio state lock poisoned").mockResolvedValueOnce(false);

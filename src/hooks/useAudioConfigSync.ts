@@ -143,7 +143,14 @@ export function useAudioConfigSync() {
             try {
               log("info", "config", `Language change: restarting only the ${side} side's STT...`);
               const sides = captureParties(next.config.you, next.config.them, useMeetingStore.getState().audioMode);
-              swapped = await setPartyLanguage(side, sides[side], { skipYouStt: skipYou, expectedMeetingId: meetingId });
+              const result = await setPartyLanguage(side, sides[side], { skipYouStt: skipYou, expectedMeetingId: meetingId });
+              if (result === null) {
+                // A forced quit released the native capture lock for shutdown.
+                // Ignore queued configuration changes for this meeting too.
+                cancelled = true;
+                return;
+              }
+              swapped = result;
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
               // A refusal would be the same for a full swap, and nothing was stopped.

@@ -323,16 +323,26 @@ pub fn quit_pending() -> bool {
     !matches!(QUIT_STATE.load(Ordering::SeqCst), QUIT_IDLE | QUIT_FAILED)
 }
 
-/// Starting a new meeting also starts a fresh attempt to save on quit.
+/// A successful normal end or a new meeting restores the normal quit path.
 pub(super) fn reset_failed_quit(app: &AppHandle) {
-    if QUIT_STATE.compare_exchange(QUIT_FAILED, QUIT_IDLE, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+    if reset_failed_quit_state(&QUIT_STATE) {
         let _ = app.emit("nexq:quit_reset", ());
     }
 }
 
+fn reset_failed_quit_state(state: &AtomicU8) -> bool {
+    state
+        .compare_exchange(QUIT_FAILED, QUIT_IDLE, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+}
+
+pub(super) fn forced_quit_pending() -> bool {
+    matches!(QUIT_STATE.load(Ordering::SeqCst), QUIT_FORCING | QUIT_READY)
+}
+
 pub(super) async fn wait_for_forced_quit() {
     let notified = FORCE_QUIT.notified();
-    if !matches!(QUIT_STATE.load(Ordering::SeqCst), QUIT_FORCING | QUIT_READY) {
+    if !forced_quit_pending() {
         notified.await;
     }
 }
@@ -494,6 +504,18 @@ mod quit_tests {
         assert_eq!(request_quit(&state, true), QuitAction::Force);
         assert_eq!(request_quit(&state, true), QuitAction::Wait);
         assert!(!mark_quit_failed(&state));
+    }
+
+    #[test]
+    fn successful_meeting_end_clears_only_a_previous_quit_failure() {
+        let state = AtomicU8::new(QUIT_IDLE);
+        assert_eq!(request_quit(&state, true), QuitAction::Prepare);
+        assert!(!reset_failed_quit_state(&state));
+        assert!(mark_quit_failed(&state));
+        assert!(reset_failed_quit_state(&state));
+        assert_eq!(request_quit(&state, true), QuitAction::Prepare);
+        assert_eq!(request_quit(&state, true), QuitAction::Force);
+        assert!(!reset_failed_quit_state(&state));
     }
 }
 

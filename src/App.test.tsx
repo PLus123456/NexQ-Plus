@@ -283,7 +283,7 @@ it("shows the exit instructions while archiving and replaces them if saving fail
     await listeners.get("nexq:quit_saving_recording")?.({ payload: null });
   });
   expect(useToastStore.getState().toasts.find((toast) => !toast.leaving)).toMatchObject({
-    message: expect.stringContaining("NexQ will quit automatically"),
+    message: expect.stringContaining("NexQ Plus will quit automatically"),
     sticky: true,
   });
 

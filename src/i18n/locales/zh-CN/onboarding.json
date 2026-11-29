@@ -1,8 +1,8 @@
 {
   "app": {
     "starting": "正在启动 {{appName}}…",
-    "quitSavingRecording": "正在保存录音，完成后将自动退出。再次退出可立即关闭 NexQ。",
-    "quitFailed": "未能完成保存。再次退出可立即关闭 NexQ，未保存的内容可能丢失。",
+    "quitSavingRecording": "正在保存录音，完成后 {{appName}} 将自动退出。再次选择退出可立即关闭应用。",
+    "quitFailed": "未能完成保存。再次选择退出将立即关闭应用，未保存的内容可能丢失。",
     "errors": {
       "app": "{{appName}} 出错了",
       "overlay": "悬浮窗加载失败",

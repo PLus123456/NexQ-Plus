@@ -1,7 +1,7 @@
 {
   "app": {
     "starting": "Starting {{appName}}...",
-    "quitSavingRecording": "Saving the recording. NexQ will quit automatically when it finishes. Choose Quit again to exit immediately.",
+    "quitSavingRecording": "Saving the recording. {{appName}} will quit automatically when it finishes. Choose Quit again to exit immediately.",
     "quitFailed": "Couldn't finish saving. Choose Quit again to exit immediately. Unsaved content may be lost.",
     "errors": {
       "app": "{{appName}} encountered an error",

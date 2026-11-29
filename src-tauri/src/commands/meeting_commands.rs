@@ -546,7 +546,11 @@ pub async fn end_meeting(
         super::audio_commands::stop_capture(app.clone(), Some(false), Some(meeting_id.clone())).await?;
     }
 
-    persist_ended_meeting(meeting_id, ending_live, true, &state, &app)
+    persist_ended_meeting(meeting_id, ending_live, true, &state, &app)?;
+    if ending_live {
+        super::updater_commands::reset_failed_quit(&app);
+    }
+    Ok(())
 }
 
 /// A repeated quit has a short budget for device shutdown. Even if the
