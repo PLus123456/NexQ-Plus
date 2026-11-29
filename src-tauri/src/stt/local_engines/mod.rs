@@ -3,6 +3,7 @@ pub mod model_discovery;
 pub mod model_registry;
 
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -134,16 +135,21 @@ impl Drop for DownloadJob {
 
 /// Downloads and extracted files go in a unique directory on the target
 /// filesystem, so publishing a fully installed model only takes a rename.
-struct StagingDir(PathBuf);
+struct StagingDir {
+    path: PathBuf,
+    engine: &'static str,
+}
 
 impl StagingDir {
     const PREFIX: &'static str = ".download-";
+    const ARCHIVE: &'static str = "model.tar.bz2";
+    const BACKUP: &'static str = "previous";
 
-    fn create(engine_dir: &Path) -> Result<Self, String> {
-        let dir = engine_dir.join(format!("{}{}", Self::PREFIX, uuid::Uuid::new_v4()));
-        std::fs::create_dir(&dir)
+    fn create(engine_dir: &Path, engine: &'static str) -> Result<Self, String> {
+        let path = engine_dir.join(format!("{}{}", Self::PREFIX, uuid::Uuid::new_v4()));
+        std::fs::create_dir(&path)
             .map_err(|e| format!("Failed to create model staging directory: {e}"))?;
-        Ok(Self(dir))
+        Ok(Self { path, engine })
     }
 
     fn clean_up_interrupted_downloads(models_dir: &Path) {
@@ -169,25 +175,66 @@ impl StagingDir {
                     .starts_with(Self::PREFIX.as_bytes())
                     && entry.file_type().is_ok_and(|kind| kind.is_dir())
                 {
-                    Self::remove(&entry.path());
+                    Self::clean_up(&entry.path(), engine.engine);
                 }
             }
         }
     }
 
-    fn remove(dir: &Path) {
-        if let Err(e) = std::fs::remove_dir_all(dir) {
+    fn clean_up(dir: &Path, engine: &str) {
+        if let Err(e) =
+            Self::restore_previous_model(dir, engine).and_then(|()| std::fs::remove_dir_all(dir))
+        {
             log::warn!(
                 "Could not clean up model staging directory {}: {e}",
                 dir.display()
             );
         }
     }
+
+    fn restore_previous_model(dir: &Path, engine: &str) -> io::Result<()> {
+        let backup = dir.join(Self::BACKUP);
+        match backup.symlink_metadata() {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+
+        let models = get_models_for_engine(engine);
+        let mut staged_filename = None;
+        for entry in std::fs::read_dir(dir)? {
+            let name = entry?.file_name();
+            if name == Self::ARCHIVE || name == Self::BACKUP {
+                continue;
+            }
+            if staged_filename.is_some() || !models.iter().any(|model| name == model.filename) {
+                return Err(io::Error::other("Could not identify the staged model"));
+            }
+            staged_filename = Some(name);
+        }
+
+        // Publishing successfully moves the staged model out of this directory.
+        let Some(filename) = staged_filename else {
+            return Ok(());
+        };
+        let target = dir.with_file_name(filename);
+        match target.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => std::fs::rename(backup, target),
+            Err(e) => Err(e),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "Cannot restore the previous model because {} exists",
+                    target.display()
+                ),
+            )),
+        }
+    }
 }
 
 impl Drop for StagingDir {
     fn drop(&mut self) {
-        Self::remove(&self.0);
+        Self::clean_up(&self.path, self.engine);
     }
 }
 
@@ -246,11 +293,11 @@ async fn run_download(
     job: &DownloadJob,
     mut cancellation: watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let stage = Arc::new(StagingDir::create(&engine_dir)?);
+    let stage = Arc::new(StagingDir::create(&engine_dir, def.engine)?);
     let result = async {
-        let staged_model = stage.0.join(def.filename);
+        let staged_model = stage.path.join(def.filename);
         let download_path = if def.is_archive {
-            stage.0.join("model.tar.bz2")
+            stage.path.join(StagingDir::ARCHIVE)
         } else {
             staged_model.clone()
         };
@@ -271,7 +318,7 @@ async fn run_download(
             tokio::task::spawn_blocking(move || {
                 downloader::extract_tar_bz2(
                     &download_path,
-                    &staging_dir.0.join(def.filename),
+                    &staging_dir.path.join(def.filename),
                     &cancellation,
                 )
             })
@@ -285,7 +332,7 @@ async fn run_download(
         job.commit(
             &staged_model,
             &engine_dir.join(def.filename),
-            &stage.0.join("previous"),
+            &stage.path.join(StagingDir::BACKUP),
         )
     }
     .await;
@@ -481,17 +528,79 @@ mod tests {
         let stage = engine_dir.join(format!(".download-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&stage).unwrap();
         std::fs::write(stage.join("model.tar.bz2"), [0]).unwrap();
+        let published_stage = engine_dir.join(format!(".download-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(published_stage.join("previous")).unwrap();
+        std::fs::write(published_stage.join("model.tar.bz2"), [0]).unwrap();
         std::fs::create_dir(&model).unwrap();
         std::fs::write(model.join("tokens.txt"), "hello 0").unwrap();
         std::fs::write(model.join("model.onnx"), [1]).unwrap();
 
         let manager = ModelManager::new(dir.clone());
-        let stale_download_exists = stage.exists();
+        let stale_download_exists = stage.exists() || published_stage.exists();
         let installed_model = manager.get_model_path(def.engine, def.model_id);
         std::fs::remove_dir_all(&dir).unwrap();
 
         assert!(!stale_download_exists);
         assert_eq!(installed_model, Some(model));
+    }
+
+    fn prepare_interrupted_model_publish(dir: &Path) -> (PathBuf, PathBuf) {
+        let def = get_model("whisper_cpp", "tiny").unwrap();
+        let engine_dir = dir.join(def.engine);
+        let model = engine_dir.join(def.filename);
+        let stage = engine_dir.join(format!(".download-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join(def.filename), b"staged model").unwrap();
+        std::fs::write(&model, b"previous model").unwrap();
+        std::fs::rename(&model, stage.join("previous")).unwrap();
+        (model, stage)
+    }
+
+    #[test]
+    fn startup_restores_the_previous_model_after_an_interrupted_publish() {
+        let dir = std::env::temp_dir().join(format!("nexq-model-test-{}", uuid::Uuid::new_v4()));
+        let (model, stage) = prepare_interrupted_model_publish(&dir);
+
+        ModelManager::new(dir.clone());
+        let recovered = std::fs::read(model);
+        let stage_exists = stage.exists();
+        std::fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(recovered.unwrap(), b"previous model");
+        assert!(!stage_exists);
+    }
+
+    #[test]
+    fn startup_keeps_a_backup_if_restoring_would_replace_another_model() {
+        let dir = std::env::temp_dir().join(format!("nexq-model-test-{}", uuid::Uuid::new_v4()));
+        let (model, stage) = prepare_interrupted_model_publish(&dir);
+        std::fs::write(&model, b"model now at destination").unwrap();
+
+        ModelManager::new(dir.clone());
+        let current = std::fs::read(model);
+        let backup = std::fs::read(stage.join("previous"));
+        std::fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(current.unwrap(), b"model now at destination");
+        assert_eq!(backup.unwrap(), b"previous model");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_does_not_clean_up_outside_a_symlinked_engine_directory() {
+        let dir = std::env::temp_dir().join(format!("nexq-model-test-{}", uuid::Uuid::new_v4()));
+        let models_dir = dir.join("models");
+        let outside = dir.join("outside");
+        let stage = outside.join(format!(".download-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(&models_dir).unwrap();
+        std::fs::create_dir_all(&stage).unwrap();
+        std::os::unix::fs::symlink(&outside, models_dir.join("sherpa_onnx")).unwrap();
+
+        ModelManager::new(models_dir);
+        let external_download_exists = stage.is_dir();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(external_download_exists);
     }
 
     #[test]
@@ -520,13 +629,13 @@ mod tests {
         let model = dir.join("model");
         std::fs::create_dir_all(&model).unwrap();
         std::fs::write(model.join("partial"), []).unwrap();
-        let stage = StagingDir::create(&dir).unwrap();
-        let staged_model = stage.0.join("model");
+        let stage = StagingDir::create(&dir, "sherpa_onnx").unwrap();
+        let staged_model = stage.path.join("model");
         std::fs::create_dir(&staged_model).unwrap();
         std::fs::write(staged_model.join("complete"), []).unwrap();
 
-        replace_model(&staged_model, &model, &stage.0.join("previous")).unwrap();
-        let stage_path = stage.0.clone();
+        replace_model(&staged_model, &model, &stage.path.join("previous")).unwrap();
+        let stage_path = stage.path.clone();
         drop(stage);
 
         assert!(model.join("complete").is_file());
