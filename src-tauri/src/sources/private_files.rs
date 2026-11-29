@@ -79,20 +79,45 @@ pub fn write_private_file(dir: &Path, content: &str) -> io::Result<PathBuf> {
 }
 
 #[cfg(unix)]
-fn secure_directory(dir: &Path) -> io::Result<()> {
-    let ownership_error = || io::Error::new(
+fn ownership_error() -> io::Error {
+    io::Error::new(
         io::ErrorKind::PermissionDenied,
         "session files require a private directory owned by this user",
-    );
-    // SAFETY: geteuid has no inputs or memory preconditions.
-    let owner = unsafe { libc::geteuid() };
-    let parent = std::fs::symlink_metadata(dir.parent().ok_or_else(ownership_error)?)?;
-    let owner_writable_only = parent.uid() == owner && parent.mode() & 0o022 == 0;
-    let system_sticky = parent.uid() == 0 && parent.mode() & 0o1000 != 0;
-    if !parent.is_dir() || !(owner_writable_only || system_sticky) {
+    )
+}
+
+#[cfg(unix)]
+fn secure_parent_directory(path: &Path, owner: u32) -> io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_dir() {
         return Err(ownership_error());
     }
+    // The system temporary directory can be shared if the sticky bit protects its entries.
+    if metadata.uid() == 0 && metadata.mode() & 0o1000 != 0 {
+        return Ok(());
+    }
+    if metadata.uid() != owner {
+        return Err(ownership_error());
+    }
+    if metadata.mode() & 0o022 != 0 {
+        // Recheck ownership on the directory handle we chmod, without following symlinks.
+        let parent = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?;
+        if parent.metadata()?.uid() != owner {
+            return Err(ownership_error());
+        }
+        parent.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
 
+#[cfg(unix)]
+fn secure_directory(dir: &Path) -> io::Result<()> {
+    // SAFETY: geteuid has no inputs or memory preconditions.
+    let owner = unsafe { libc::geteuid() };
+    secure_parent_directory(dir.parent().ok_or_else(ownership_error)?, owner)?;
     let metadata = std::fs::symlink_metadata(dir)?;
     if !metadata.is_dir() || metadata.uid() != owner {
         return Err(ownership_error());
@@ -224,6 +249,38 @@ mod tests {
         drop(file);
         assert!(!path.exists());
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tightens_a_user_owned_parent_created_with_a_group_writable_umask() {
+        let parent = temp_dir("group-writable-parent");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let dir = parent.join("agent-private");
+
+        let result = PrivateFile::new(&dir, "{}").map(drop);
+        let parent_mode = std::fs::metadata(&parent).unwrap().mode() & 0o777;
+        std::fs::remove_dir_all(&parent).unwrap();
+
+        result.unwrap();
+        assert_eq!(parent_mode, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_a_foreign_owned_parent_without_changing_its_permissions() {
+        let parent = temp_dir("foreign-parent");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let other_uid = std::fs::metadata(&parent).unwrap().uid().wrapping_add(1);
+
+        let result = secure_parent_directory(&parent, other_uid);
+        let parent_mode = std::fs::metadata(&parent).unwrap().mode() & 0o777;
+        std::fs::remove_dir(&parent).unwrap();
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(parent_mode, 0o775);
     }
 
     #[cfg(unix)]
