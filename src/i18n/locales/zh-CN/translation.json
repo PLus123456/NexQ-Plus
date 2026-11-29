@@ -201,6 +201,8 @@
       "show": "显示 API Key",
       "hide": "隐藏 API Key",
       "saveAndTest": "保存并测试",
+      "saveAnyway": "仍然保存，稍后再测",
+      "savedUntested": "凭据已保存，可以稍后测试连接。",
       "test": "测试连接",
       "clear": "清除",
       "clearTitle": "删除已保存的 API Key",

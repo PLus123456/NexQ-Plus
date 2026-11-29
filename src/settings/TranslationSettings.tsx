@@ -7,7 +7,7 @@ import { useTranslationStore, errorMessage } from "../stores/translationStore";
 import { useConfigStore } from "../stores/configStore";
 import { hasApiKey, deleteApiKey, listOpusMtModels } from "../lib/ipc";
 import { testTranslationProvider } from "../lib/translation/ipc";
-import type { TranslationProviderType, OpusMtModelStatus } from "../lib/types";
+import type { TranslationConnectionStatus, TranslationProviderType, OpusMtModelStatus } from "../lib/types";
 import { TRANSLATION_COMMON, languageLabel } from "../lib/languages";
 import { LanguageCombobox } from "../components/LanguageCombobox";
 import { useT } from "../i18n";
@@ -30,7 +30,7 @@ import { LlmTranslationPanel } from "./translation/LlmTranslationPanel";
 import { PartyTranslationPicker } from "./translation/PartyTranslationPicker";
 import { ProviderEndpointField } from "./translation/ProviderEndpointField";
 import { SonioxTranslationCard } from "./translation/SonioxTranslationCard";
-import { saveTestedTranslationCredentials, useTranslationCredentialDraft } from "./translation/credentials";
+import { saveTranslationCredentials, useTranslationCredentialDraft } from "./translation/credentials";
 import {
   ALL_PROVIDERS,
   AZURE_REGIONS,
@@ -59,7 +59,7 @@ const DOT_COLORS: Record<BadgeVariant, string> = {
   "no-key": "bg-muted-foreground/40",
 };
 
-type ConnectionStatus = "idle" | "testing" | "success" | "error";
+type ConnectionStatus = "idle" | "testing" | "success" | "testFailed" | "saved" | "error";
 
 // ══════════════════════════════════════════════════════════════
 
@@ -92,6 +92,7 @@ export function TranslationSettings() {
   const { apiKey, hasStoredKey, keyDirty, region: azureRegion, regionDirty } = credentials;
   const [showApiKey, setShowApiKey] = useState(false);
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>("idle");
+  const [saving, setSaving] = useState(false);
   const [statusMessage, setStatusMessage] = useState("");
   const testRevision = useRef(0);
   const [keyStatusMap, setKeyStatusMap] = useState<Record<string, boolean>>({});
@@ -166,6 +167,12 @@ export function TranslationSettings() {
   const customEndpoint = isCloudProvider(selectedProvider) ? endpoints[selectedProvider].trim() : "";
   useEffect(invalidateTest, [customEndpoint, invalidateTest]);
 
+  const draftKey = keyDirty ? apiKey.trim() || undefined : undefined;
+  const hasCredentialChanges = Boolean(draftKey || regionDirty);
+  const canTest = keyDirty ? Boolean(draftKey) : hasStoredKey || Boolean(customEndpoint);
+  const canSaveAnyway = connectionStatus === "testFailed" && hasCredentialChanges;
+  const busy = saving || connectionStatus === "testing";
+
   // ── Badge state ──
 
   function getBadgeState(p: ProviderOption): BadgeState {
@@ -196,10 +203,9 @@ export function TranslationSettings() {
     setSelectedProvider(prov);
   };
 
-  const handleSaveAndTest = async () => {
-    if (!currentProviderOption?.requiresApiKey || !credentials.loaded) return;
-    const key = keyDirty ? apiKey.trim() : undefined;
-    if (!key && !hasStoredKey && !customEndpoint) return;
+  const handleSaveAndTest = async (saveAnyway: boolean) => {
+    if (!currentProviderOption?.requiresApiKey || !credentials.loaded || busy) return;
+    if (saveAnyway ? !canSaveAnyway : !canTest) return;
 
     const revision = ++testRevision.current;
     const isCurrent = () => {
@@ -208,22 +214,38 @@ export function TranslationSettings() {
         && isCloudProvider(selectedProvider) && current.endpoints[selectedProvider].trim() === customEndpoint;
     };
     const region = currentProviderOption.needsRegion ? azureRegion : undefined;
+    if (!isCurrent()) return;
 
-    setConnectionStatus("testing");
-    setStatusMessage(t("settings.apiKey.testing"));
-
+    let result: TranslationConnectionStatus | undefined;
     try {
-      const result = await testTranslationProvider(selectedProvider, { endpoints }, region, key);
-      if (!isCurrent()) return;
-
-      if (result.connected) {
-        if (key || regionDirty) {
-          await saveTestedTranslationCredentials(currentProviderOption, key, region);
-          if (key) setKeyStatusMap((prev) => ({ ...prev, [currentProviderOption.credentialKey]: true }));
-        }
-        if (selectedProvider === useTranslationStore.getState().provider) void syncBackend();
+      if (!saveAnyway) {
+        setConnectionStatus("testing");
+        setStatusMessage(t("settings.apiKey.testing"));
+        result = await testTranslationProvider(selectedProvider, { endpoints }, region, draftKey);
         if (!isCurrent()) return;
-        credentials.update({ hasStoredKey: hasStoredKey || Boolean(key), keyDirty: false, regionDirty: false });
+        if (!result.connected) throw new Error(result.error || t("settings.apiKey.failed"));
+      }
+
+      if (hasCredentialChanges) {
+        setSaving(true);
+        try {
+          await saveTranslationCredentials(currentProviderOption, draftKey, region);
+        } finally {
+          setSaving(false);
+        }
+        if (draftKey) setKeyStatusMap((prev) => ({ ...prev, [currentProviderOption.credentialKey]: true }));
+        if (saveAnyway) {
+          setTestedProviders((prev) => {
+            const next = new Set(prev);
+            next.delete(selectedProvider);
+            return next;
+          });
+        }
+      }
+      if (selectedProvider === useTranslationStore.getState().provider) void syncBackend();
+      if (!isCurrent()) return;
+      credentials.update({ hasStoredKey: hasStoredKey || Boolean(draftKey), keyDirty: false, regionDirty: false });
+      if (result) {
         setConnectionStatus("success");
         setStatusMessage(
           result.language_count > 0
@@ -232,12 +254,12 @@ export function TranslationSettings() {
         );
         setTestedProviders((prev) => new Set(prev).add(selectedProvider));
       } else {
-        setConnectionStatus("error");
-        setStatusMessage(result.error || t("settings.apiKey.failed"));
+        setConnectionStatus("saved");
+        setStatusMessage(t("settings.apiKey.savedUntested"));
       }
     } catch (e) {
       if (!isCurrent()) return;
-      setConnectionStatus("error");
+      setConnectionStatus(saveAnyway || !result?.connected ? "testFailed" : "error");
       setStatusMessage(errorMessage(e));
     }
   };
@@ -421,13 +443,13 @@ export function TranslationSettings() {
                   </div>
 
                   {/* New or changed key → Save & Test; otherwise Test (also keyless with a custom address) */}
-                  {(keyDirty ? apiKey.trim() !== "" : (hasStoredKey || Boolean(customEndpoint))) && (
+                  {canTest && (
                     <button
-                      onClick={handleSaveAndTest}
-                      disabled={!credentials.loaded || connectionStatus === "testing"}
+                      onClick={() => void handleSaveAndTest(false)}
+                      disabled={!credentials.loaded || busy}
                       className="flex items-center gap-1.5 rounded-lg bg-primary px-3 py-2 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                     >
-                      {connectionStatus === "testing" ? (
+                      {busy ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       ) : (
                         <Wifi className="h-3.5 w-3.5" />
@@ -440,7 +462,7 @@ export function TranslationSettings() {
                   {hasStoredKey && !keyDirty && (
                     <button
                       onClick={handleClearKey}
-                      disabled={connectionStatus === "testing"}
+                      disabled={busy}
                       className="flex items-center gap-1.5 rounded-lg border border-destructive/30 px-3 py-2 text-xs font-medium text-destructive hover:bg-destructive/10 transition-colors cursor-pointer"
                       title={t("settings.apiKey.clearTitle")}
                     >
@@ -466,8 +488,8 @@ export function TranslationSettings() {
 
                 {/* Status feedback */}
                 <div className="mt-2 min-h-[18px]">
-                  {connectionStatus === "testing" && (
-                    <p className="text-xs text-muted-foreground">{statusMessage}</p>
+                  {busy && (
+                    <p className="text-xs text-muted-foreground">{saving ? t("common:status.saving") : statusMessage}</p>
                   )}
                   {connectionStatus === "success" && (
                     <div className="flex items-center gap-1.5 text-xs text-success">
@@ -475,11 +497,24 @@ export function TranslationSettings() {
                       {statusMessage}
                     </div>
                   )}
-                  {connectionStatus === "error" && (
+                  {!busy && (connectionStatus === "error" || connectionStatus === "testFailed") && (
                     <div className="flex items-start gap-1.5 text-xs text-destructive" role="alert">
                       <XCircle className="mt-0.5 h-3 w-3 shrink-0" />
                       <span className="break-words">{statusMessage}</span>
                     </div>
+                  )}
+                  {canSaveAnyway && (
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveAndTest(true)}
+                      disabled={busy}
+                      className="mt-1 text-xs text-primary underline-offset-2 hover:underline cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {t("settings.apiKey.saveAnyway")}
+                    </button>
+                  )}
+                  {connectionStatus === "saved" && (
+                    <p className="text-xs text-muted-foreground" role="status">{statusMessage}</p>
                   )}
                   {connectionStatus === "idle" && hasStoredKey && !keyDirty && (
                     <p className="text-xs text-success/70">{t("settings.apiKey.stored")}</p>

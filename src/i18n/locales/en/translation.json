@@ -204,6 +204,8 @@
       "show": "Show API key",
       "hide": "Hide API key",
       "saveAndTest": "Save & Test",
+      "saveAnyway": "Save anyway and test later",
+      "savedUntested": "Credentials saved. Test the connection later.",
       "test": "Test Connection",
       "clear": "Clear",
       "clearTitle": "Remove stored API key",

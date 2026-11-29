@@ -1,7 +1,8 @@
 // First-run / quick setup for translation (step 4 of the first-run wizard):
 // translate or not, which parties, the target language, and who translates
 // (the STT engine itself when it can — Soniox —, the LLM, DeepL, Microsoft,
-// Google). A service that needs a key is tested before the step counts as done.
+// Google). Credentials can be saved after a failed test. A successful test
+// marks the service as ready in the wizard.
 //
 // Status (the wizard moves on only with ok or skipped): "skipped" when
 // translation is off; "ok" when the STT engine translates every chosen party
@@ -27,14 +28,17 @@ import {
   serviceParties,
 } from "../../lib/translation/nativeTranslation";
 import type { PartyTranslationMode, TranslateParties, TranslationParty } from "../../lib/translation/types";
-import type { MeetingAudioConfig, TranslationProviderType } from "../../lib/types";
+import type { MeetingAudioConfig, TranslationConnectionStatus, TranslationProviderType } from "../../lib/types";
 import type { QuickSetupProps, QuickSetupStatus } from "../quickSetup";
 import { ProviderEndpointField } from "./ProviderEndpointField";
 import { AZURE_REGIONS, CLOUD_PROVIDERS, isCloudProvider, providerOption } from "./providers";
-import { saveTestedTranslationCredentials, useTranslationCredentialDraft } from "./credentials";
+import { saveTranslationCredentials, useTranslationCredentialDraft } from "./credentials";
 import { engineName } from "./PartyTranslationPicker";
 
-type TestState = { state: "idle" } | { state: "testing" } | { state: "ok"; ms: number } | { state: "error"; message: string };
+type TestState =
+  | { state: "idle" | "testing" | "saved" }
+  | { state: "ok"; ms: number }
+  | { state: "error"; message: string; failedTest: boolean; canSaveAnyway: boolean };
 
 const QUICK_PROVIDERS: readonly TranslationProviderType[] = ["llm", ...CLOUD_PROVIDERS.map((p) => p.value)];
 
@@ -61,6 +65,7 @@ export function TranslationQuickSetup({ variant, onStatusChange }: QuickSetupPro
 
   const [showEndpoint, setShowEndpoint] = useState(false);
   const [testResult, setTestResult] = useState<{ signature: string; test: TestState } | null>(null);
+  const [saving, setSaving] = useState(false);
   const testRevision = useRef(0);
   const previousProvider = useRef(provider);
   const keyId = useId();
@@ -85,6 +90,10 @@ export function TranslationQuickSetup({ variant, onStatusChange }: QuickSetupPro
   const test: TestState = testResult?.signature === signature ? testResult.test : { state: "idle" };
   const testPassed = test.state === "ok" || (test.state === "idle" && credentials.loaded && !keyDirty && !regionDirty
     && passedConfig?.signature === signature && (!passedConfig.keyRequired || hasStoredKey));
+  const draftKey = keyDirty ? apiKey.trim() || undefined : undefined;
+  const hasCredentialChanges = Boolean(draftKey || regionDirty);
+  const canSaveAnyway = test.state === "error" && test.canSaveAnyway && hasCredentialChanges;
+  const busy = saving || test.state === "testing";
   const invalidateTest = (forgetPassed = true) => {
     testRevision.current += 1;
     if (forgetPassed) passedConfig = null;
@@ -145,10 +154,9 @@ export function TranslationQuickSetup({ variant, onStatusChange }: QuickSetupPro
     applyModes(next);
   };
 
-  const runTest = async () => {
-    if (!option || !credentials.loaded) return;
+  const testAndSave = async (saveAnyway: boolean) => {
+    if (!option || !credentials.loaded || busy || (saveAnyway && !canSaveAnyway)) return;
     const revision = ++testRevision.current;
-    const key = keyDirty ? apiKey.trim() || undefined : undefined;
     const testRegion = option.needsRegion ? region : undefined;
     const updateTest = (state: TestState) => setTestResult({ signature, test: state });
     const isCurrent = () => {
@@ -158,28 +166,41 @@ export function TranslationQuickSetup({ variant, onStatusChange }: QuickSetupPro
         && (provider !== "llm" || (current.llm === llm && current.targetLang === targetLang))
         && serviceParties(current.translateParties, useConfigStore.getState().meetingAudioConfig).length > 0;
     };
+    if (!isCurrent()) return;
     passedConfig = null;
-    updateTest({ state: "testing" });
+    let result: TranslationConnectionStatus | undefined;
     try {
-      const result = await testTranslationProvider(provider, { endpoints, llm }, testRegion, key);
-      if (!isCurrent()) return;
-      if (result.connected) {
-        if (key || regionDirty) {
-          await saveTestedTranslationCredentials(option, key, testRegion);
-        }
+      if (!saveAnyway) {
+        updateTest({ state: "testing" });
+        result = await testTranslationProvider(provider, { endpoints, llm }, testRegion, draftKey);
         if (!isCurrent()) return;
-        const keySaved = hasStoredKey || Boolean(key);
-        credentials.update({ hasStoredKey: keySaved, keyDirty: false, regionDirty: false });
+        if (!result.connected) throw new Error(result.error || t("common:errors.unknown"));
+      }
+
+      if (hasCredentialChanges) {
+        setSaving(true);
+        try {
+          await saveTranslationCredentials(option, draftKey, testRegion);
+        } finally {
+          setSaving(false);
+        }
+      }
+      if (useTranslationStore.getState().provider === provider) void syncBackend();
+      if (!isCurrent()) return;
+      const keySaved = hasStoredKey || Boolean(draftKey);
+      credentials.update({ hasStoredKey: keySaved, keyDirty: false, regionDirty: false });
+      if (result) {
         passedConfig = { signature, keyRequired: keySaved };
         updateTest({ state: "ok", ms: result.response_ms });
-        void syncBackend();
         // Set up and working: meetings start with live translation on.
         setAutoTranslateEnabled(true);
       } else {
-        updateTest({ state: "error", message: result.error || t("common:errors.unknown") });
+        updateTest({ state: "saved" });
       }
     } catch (e) {
-      if (isCurrent()) updateTest({ state: "error", message: errorMessage(e) });
+      if (!isCurrent()) return;
+      const failedTest = !saveAnyway && !result?.connected;
+      updateTest({ state: "error", message: errorMessage(e), failedTest, canSaveAnyway: failedTest || saveAnyway });
     }
   };
 
@@ -400,13 +421,23 @@ export function TranslationQuickSetup({ variant, onStatusChange }: QuickSetupPro
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={runTest}
-                  disabled={!canTest || test.state === "testing"}
+                  onClick={() => void testAndSave(false)}
+                  disabled={!canTest || busy}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-border/50 bg-background px-4 py-2 text-sm font-medium text-foreground transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                 >
-                  {test.state === "testing" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Wifi className="h-3.5 w-3.5" />}
-                  {cloud && ((keyDirty && apiKey.trim()) || regionDirty) ? t("settings.apiKey.saveAndTest") : t("common:actions.testConnection")}
+                  {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Wifi className="h-3.5 w-3.5" />}
+                  {saving ? t("common:status.saving") : cloud && hasCredentialChanges ? t("settings.apiKey.saveAndTest") : t("common:actions.testConnection")}
                 </button>
+                {canSaveAnyway && (
+                  <button
+                    type="button"
+                    onClick={() => void testAndSave(true)}
+                    disabled={busy}
+                    className="text-xs text-primary underline-offset-2 hover:underline cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {t("settings.apiKey.saveAnyway")}
+                  </button>
+                )}
                 {test.state === "ok" && (
                   <span className="flex items-center gap-1 text-xs text-success" role="status">
                     <CheckCircle className="h-3 w-3" />
@@ -423,8 +454,13 @@ export function TranslationQuickSetup({ variant, onStatusChange }: QuickSetupPro
               {test.state === "error" && (
                 <p className="flex items-start gap-1.5 text-xs text-destructive" role="alert">
                   <XCircle className="mt-0.5 h-3 w-3 shrink-0" />
-                  <span className="break-words">{t("common:errors.testFailed", { detail: test.message })}</span>
+                  <span className="break-words">
+                    {test.failedTest ? t("common:errors.testFailed", { detail: test.message }) : test.message}
+                  </span>
                 </p>
+              )}
+              {test.state === "saved" && (
+                <p className="text-xs text-muted-foreground" role="status">{t("settings.apiKey.savedUntested")}</p>
               )}
               {test.state === "idle" && !testPassed && (
                 <p className="text-xs text-muted-foreground">{t("quickSetup.testNeeded")}</p>

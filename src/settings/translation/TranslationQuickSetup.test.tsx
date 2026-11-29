@@ -131,6 +131,34 @@ describe("TranslationQuickSetup", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("Google API returned 403");
   });
 
+  it("saves a key for an unavailable custom service only when requested", async () => {
+    useTranslationStore.setState({
+      provider: "google",
+      endpoints: { deepl: "", microsoft: "", google: "https://proxy.lan/v2" },
+    });
+    invoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_api_key") return "old-key";
+      if (cmd === "test_translation_connection") throw new Error("Proxy unavailable");
+      return undefined;
+    });
+    const onStatusChange = await renderStep();
+    fireEvent.change(screen.getByLabelText("API Key"), { target: { value: "new-key" } });
+
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save & Test" })));
+    expect(lastStatus(onStatusChange)).toEqual(["error", "Proxy unavailable"]);
+    expect(invoke.mock.calls.filter(([cmd]) => cmd.startsWith("store_"))).toEqual([]);
+
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save anyway and test later" })));
+
+    expect(invoke.mock.calls.filter(([cmd]) => cmd.startsWith("store_"))).toEqual([
+      ["store_api_key", { provider: "translation_google", key: "new-key" }],
+    ]);
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === "test_translation_connection")).toHaveLength(1);
+    expect(screen.getByRole("status")).toHaveTextContent("Credentials saved. Test the connection later.");
+    expect(lastStatus(onStatusChange)).toEqual(["incomplete", undefined]);
+    expect(useTranslationStore.getState().autoTranslateEnabled).toBe(false);
+  });
+
   it("ignores a test that finishes after switching away from the provider and back", async () => {
     let resolveTest: (value: unknown) => void = () => {};
     invoke.mockImplementation(async (cmd) => {

@@ -66,7 +66,7 @@ fn read_keys(state: &AppState, region: Option<String>) -> TranslationKeys {
     keys
 }
 
-/// Saves the tested Microsoft Translator key and region under one credential lock.
+/// Saves the Microsoft Translator key and region under one credential lock.
 #[command]
 pub async fn store_microsoft_translation_credentials(
     app: AppHandle,

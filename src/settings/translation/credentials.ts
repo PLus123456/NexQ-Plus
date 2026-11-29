@@ -51,8 +51,8 @@ export function useTranslationCredentialDraft(option: ProviderOption | undefined
   return { ...(draft.slot === slot ? draft : emptyDraft(slot)), update };
 }
 
-/** Persist the credential fields that just passed a connection test. */
-export async function saveTestedTranslationCredentials(
+/** Save the key and region together when both are provided. */
+export async function saveTranslationCredentials(
   option: ProviderOption,
   apiKey: string | undefined,
   region: string | undefined,

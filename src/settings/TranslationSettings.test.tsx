@@ -96,6 +96,37 @@ describe("TranslationSettings", () => {
     ]);
   });
 
+  it.each([
+    { field: "key and region", draftKey: "draft-key" },
+    { field: "region alone", draftKey: undefined },
+  ])("can save the Microsoft $field offline", async ({ draftKey }) => {
+    invoke.mockImplementation(async (cmd, args) => {
+      if (cmd === "get_api_key") return args?.provider === "translation_microsoft" ? "saved-key" : "eastus";
+      if (cmd === "test_translation_connection") return { connected: false, language_count: 0, response_ms: 5, error: "Offline" };
+      return respond(cmd);
+    });
+    await renderPage();
+    fireEvent.click(screen.getByRole("button", { name: /Microsoft Translator/ }));
+    await act(async () => {});
+    if (draftKey) fireEvent.change(screen.getByLabelText("API Key"), { target: { value: draftKey } });
+    fireEvent.change(screen.getByRole("combobox", { name: /region/i }), { target: { value: "westus" } });
+
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save & Test" })));
+    expect(invoke).toHaveBeenCalledWith("test_translation_connection", expect.objectContaining({
+      provider: "microsoft", apiKey: draftKey, region: "westus",
+    }));
+    expect(invoke.mock.calls.filter(([cmd]) => cmd.startsWith("store_"))).toEqual([]);
+
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save anyway and test later" })));
+
+    expect(invoke.mock.calls.filter(([cmd]) => cmd.startsWith("store_"))).toEqual(draftKey
+      ? [["store_microsoft_translation_credentials", { key: draftKey, region: "westus" }]]
+      : [["store_api_key", { provider: "translation_microsoft_region", key: "westus" }]]);
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === "test_translation_connection")).toHaveLength(1);
+    expect(screen.getByRole("status")).toHaveTextContent("Credentials saved. Test the connection later.");
+    expect(screen.getByRole("button", { name: /Set Microsoft Translator as Active/ })).toBeEnabled();
+  });
+
   it("the wait before translating can be typed freely and is saved on blur", async () => {
     useTranslationStore.setState({ liveSettleMs: 1200 });
     await renderPage();
