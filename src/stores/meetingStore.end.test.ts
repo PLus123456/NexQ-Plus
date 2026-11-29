@@ -16,7 +16,11 @@ vi.mock("@tauri-apps/api/event", () => ({
     return () => { events.listeners.delete(name); };
   },
 }));
-vi.mock("@tauri-apps/api/webviewWindow", () => ({ getCurrentWebviewWindow: () => ({ label: "launcher" }) }));
+const nativeOverlay = vi.hoisted(() => ({ window: { label: "overlay" } as { label: string } | null }));
+vi.mock("@tauri-apps/api/webviewWindow", () => ({
+  getCurrentWebviewWindow: () => ({ label: "launcher" }),
+  WebviewWindow: { getByLabel: async (label: string) => (label === "overlay" ? nativeOverlay.window : null) },
+}));
 vi.mock("../lib/webSpeechLifecycle", () => ({ stopWebSpeechRecognition: browserStop }));
 vi.mock("../hooks/useCallLogCapture", () => ({ discardMeetingAiHistory: () => {}, flushMeetingAiHistory }));
 
@@ -46,6 +50,7 @@ beforeEach(() => {
   flushMeetingAiHistory.mockReset().mockResolvedValue(undefined);
   events.emit.mockClear();
   events.listeners.clear();
+  nativeOverlay.window = { label: "overlay" };
 });
 
 describe("meeting end drains speech before saving", () => {
@@ -109,6 +114,22 @@ describe("meeting end drains speech before saving", () => {
       expect(invoke.mock.calls.filter(([name]) => name === "stop_capture")).toHaveLength(1);
       expect(invoke.mock.calls.filter(([name]) => name === "end_meeting")).toHaveLength(1);
       expect(events.emit).toHaveBeenCalledWith("nexq:meeting_ended", { meetingId: "m1", window: "launcher" });
+    } finally {
+      detach();
+    }
+  });
+
+  it("saves launcher data at once if the overlay window no longer exists", async () => {
+    const detach = attachMeetingWindow();
+    try {
+      nativeOverlay.window = null;
+      useBookmarkStore.getState().addBookmark(42, "Save locally");
+      await useMeetingStore.getState().endMeetingFlow();
+
+      expect(events.emit).not.toHaveBeenCalledWith("nexq:save_overlay_meeting", expect.anything());
+      expect(invoke).toHaveBeenCalledWith("save_meeting_bookmarks", expect.objectContaining({ meetingId: "m1" }));
+      expect(invoke).toHaveBeenCalledWith("end_meeting", { meetingId: "m1" });
+      expect(useMeetingStore.getState().activeMeeting).toBeNull();
     } finally {
       detach();
     }

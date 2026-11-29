@@ -50,12 +50,11 @@ export function acknowledgeOverlaySave(result: OverlaySaveResult): Promise<void>
 }
 
 export async function saveMeetingInOverlay(meetingId: string, saveTranscript: boolean): Promise<OverlayMeetingData | null> {
-  if (saveTranscript) {
-    // During recovery, a missing native window has no transcript to flush.
-    // Continue waiting for a save reply if the window lookup fails.
-    const overlay = await WebviewWindow.getByLabel("overlay").catch(() => undefined);
-    if (overlay === null) return null;
-  }
+  // A destroyed overlay window can't reply: let the launcher save locally
+  // instead of waiting out the timeout (and failing every retry the same way).
+  // Continue waiting for a save reply if the window lookup fails.
+  const overlay = await WebviewWindow.getByLabel("overlay").catch(() => undefined);
+  if (overlay === null) return null;
   const request: OverlaySaveRequest = { meetingId, requestId: crypto.randomUUID(), ...(saveTranscript ? { saveTranscript } : {}) };
   let finish!: (result: OverlaySaveResult) => void;
   const done = new Promise<OverlaySaveResult>((resolve) => { finish = resolve; });
