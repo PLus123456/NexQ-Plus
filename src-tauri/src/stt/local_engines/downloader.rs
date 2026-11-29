@@ -269,10 +269,13 @@ world 1
             cancel.send_replace(true);
         };
 
-        // Poll the downloader first so it reaches the pending body read
-        // before the second branch signals cancellation.
+        // `download_file` reports the headers synchronously right before its
+        // body loop, so by the time the second branch sees that report the
+        // downloader is already parked on the body read; the order the join
+        // polls them in does not matter. An await added between that report
+        // and the loop would let this test pass without covering the wake-up.
         let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(biased; download, cancel_after_headers)
+            tokio::join!(download, cancel_after_headers)
         })
         .await
         .expect("cancellation should wake the downloader");
