@@ -25,80 +25,30 @@ pub enum MeetingAudioConfigMutation {
     },
 }
 
-fn apply_audio_changes(
-    saved: &mut Map<String, Value>,
-    previous: &Map<String, Value>,
-    config: &Map<String, Value>,
-    migration: bool,
-) {
-    for (key, value) in config {
-        if previous.get(key) == Some(value) {
-            continue;
-        }
-        if matches!(key.as_str(), "you" | "them") {
-            if let (Some(Value::Object(saved)), Some(Value::Object(previous)), Value::Object(config)) =
-                (saved.get_mut(key), previous.get(key), value)
-            {
-                let saved_engine = saved.get("stt_provider").cloned();
-                let saved_model = saved.get("local_model_id").cloned();
-                apply_audio_changes(saved, previous, config, migration);
-                let engine = saved.get("stt_provider");
-                // Model IDs apply only to their engine. A stale model edit must
-                // not attach the model of an old engine to the current one.
-                let model = if engine != config.get("stt_provider") {
-                    saved_model
-                } else if engine != saved_engine.as_ref() {
-                    config.get("local_model_id").cloned()
-                } else {
-                    continue;
-                };
-                if let Some(model) = model {
-                    saved.insert("local_model_id".to_string(), model);
-                } else {
-                    saved.remove("local_model_id");
-                }
-                continue;
-            }
-        }
-        if !migration || saved.get(key) == previous.get(key) {
-            saved.insert(key.clone(), value.clone());
-        }
-    }
-    for (key, value) in previous {
-        if !config.contains_key(key) && (!migration || saved.get(key) == Some(value)) {
-            saved.remove(key);
-        }
-    }
-}
-
 fn edit_meeting_audio_config(
-    saved: Option<Map<String, Value>>,
-    previous: Option<Map<String, Value>>,
-    config: Map<String, Value>,
+    saved: Option<&Map<String, Value>>,
+    previous: Option<&Map<String, Value>>,
+    mut config: Map<String, Value>,
     legacy_recording: Option<bool>,
     migration: bool,
-) -> Map<String, Value> {
+) -> Option<Map<String, Value>> {
+    // Two windows can load concurrently. A migration may only replace the
+    // snapshot it read, so it cannot undo a user edit made during startup.
+    if migration && saved != previous {
+        return None;
+    }
     let recording = saved
-        .as_ref()
         .and_then(|config| config.get("recording_enabled"))
         .and_then(Value::as_bool)
         .or(legacy_recording);
-    let mut result = match (saved, previous) {
-        (Some(mut saved), Some(previous)) => {
-            apply_audio_changes(&mut saved, &previous, &config, migration);
-            saved
-        }
-        (Some(saved), None) if migration => saved,
-        _ => config,
-    };
     if let Some(enabled) = recording {
-        result.insert("recording_enabled".to_string(), Value::Bool(enabled));
+        config.insert("recording_enabled".to_string(), Value::Bool(enabled));
     }
-    result
+    Some(config)
 }
 
-/// Apply the window's edits to the latest saved audio config. A recording toggle
-/// owns only its field, and other audio edits keep the current recording value.
+/// Save the two-party configuration as a unit, with recording independently
+/// updated so a toggle and an audio edit can safely cross between windows.
 #[command]
 pub fn mutate_meeting_audio_config(
     mutation: MeetingAudioConfigMutation,
@@ -127,11 +77,14 @@ pub fn mutate_meeting_audio_config(
         }
         MeetingAudioConfigMutation::Edit { previous, config, migration } => {
             let legacy_recording = store.get(RECORDING_KEY).and_then(|value| value.as_bool());
-            let config = Value::Object(edit_meeting_audio_config(
-                saved, previous, config, legacy_recording, migration,
-            ));
+            let Some(config) = edit_meeting_audio_config(
+                saved.as_ref(), previous.as_ref(), config, legacy_recording, migration,
+            ) else {
+                return Ok(saved.map(Value::Object));
+            };
+            let config = Value::Object(config);
             store.set(MEETING_AUDIO_KEY, config.clone());
-            // Mirror compatibility fields from the merged value, not the editing window's snapshot.
+            // Keep the legacy fields synchronized with the canonical config.
             for (party, key) in [("you", "micDeviceId"), ("them", "systemDeviceId")] {
                 let device = config[party]["device_id"].as_str().filter(|id| !id.is_empty());
                 store.set(key, device.map_or(Value::Null, |id| Value::String(id.to_string())));
@@ -238,12 +191,7 @@ mod tests {
     }
 
     #[test]
-    fn audio_edit_changes_only_edited_fields_and_keeps_recording() {
-        let previous = object(json!({
-            "you": { "language": "en-US", "local_model_id": "base", "stt_provider": "whisper_cpp" },
-            "them": { "language": "en-US", "device_id": "old" },
-            "recording_enabled": false,
-        }));
+    fn audio_edit_saves_the_complete_configuration_and_keeps_recording() {
         let saved = object(json!({
             "you": { "language": "en-US", "local_model_id": "base", "stt_provider": "whisper_cpp" },
             "them": { "language": "en-US", "device_id": "usb" },
@@ -255,22 +203,13 @@ mod tests {
             "recording_enabled": false,
         }));
 
-        let result = edit_meeting_audio_config(Some(saved), Some(previous), edit, Some(false), false);
+        let result = edit_meeting_audio_config(Some(&saved), None, edit, Some(false), false).unwrap();
 
         assert_eq!(Value::Object(result), json!({
             "you": { "language": "en-US", "stt_provider": "web_speech" },
-            "them": { "language": "zh-CN", "device_id": "usb" },
+            "them": { "language": "zh-CN", "device_id": "old" },
             "recording_enabled": true,
         }));
-    }
-
-    #[test]
-    fn audio_edit_discards_a_model_change_for_a_replaced_engine() {
-        let previous = object(json!({ "them": { "stt_provider": "whisper_cpp", "local_model_id": "base" } }));
-        let saved = object(json!({ "them": { "stt_provider": "parakeet_tdt", "local_model_id": "parakeet-v3" } }));
-        let edit = object(json!({ "them": { "stt_provider": "whisper_cpp", "local_model_id": "small" } }));
-
-        assert_eq!(edit_meeting_audio_config(Some(saved.clone()), Some(previous), edit, None, false), saved);
     }
 
     #[test]
@@ -284,11 +223,46 @@ mod tests {
             "recording_enabled": false,
         }));
 
-        let result = edit_meeting_audio_config(Some(saved), Some(previous), migration, None, true);
+        assert_eq!(edit_meeting_audio_config(Some(&saved), Some(&previous), migration, None, true), None);
+    }
+
+    #[test]
+    fn last_audio_edit_keeps_one_exclusive_engine() {
+        let saved = object(json!({
+            "you": { "stt_provider": "web_speech" }, "them": { "stt_provider": "parakeet_tdt" },
+            "recording_enabled": true,
+        }));
+        let edit = object(json!({
+            "you": { "stt_provider": "whisper_cpp" }, "them": { "stt_provider": "windows_native" },
+            "recording_enabled": false,
+        }));
+
+        let result = edit_meeting_audio_config(Some(&saved), None, edit, None, false).unwrap();
 
         assert_eq!(Value::Object(result), json!({
-            "them": { "stt_provider": "whisper_cpp", "language": "zh-CN", "local_model_id": "base" },
+            "you": { "stt_provider": "whisper_cpp" }, "them": { "stt_provider": "windows_native" },
             "recording_enabled": true,
+        }));
+    }
+
+    #[test]
+    fn applying_a_preset_restores_its_engines_and_keeps_recording() {
+        let previous = object(json!({
+            "you": { "stt_provider": "web_speech" }, "them": { "stt_provider": "parakeet_tdt", "language": "en-US" },
+            "preset_name": null, "recording_enabled": false,
+        }));
+        let saved = object(json!({
+            "you": { "stt_provider": "web_speech" }, "them": { "stt_provider": "soniox", "language": "en-US" },
+            "preset_name": null, "recording_enabled": true,
+        }));
+        let mut preset = previous;
+        preset.insert("preset_name".to_string(), json!("Free"));
+
+        let result = edit_meeting_audio_config(Some(&saved), None, preset, None, false).unwrap();
+
+        assert_eq!(Value::Object(result), json!({
+            "you": { "stt_provider": "web_speech" }, "them": { "stt_provider": "parakeet_tdt", "language": "en-US" },
+            "preset_name": "Free", "recording_enabled": true,
         }));
     }
 }

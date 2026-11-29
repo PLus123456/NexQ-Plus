@@ -593,10 +593,11 @@ export interface MeetingAudioConfig {
   noise_preset?: string;
 }
 
-/** An edit applied to the current audio config in the shared store. */
+/** A recording toggle or complete audio config. Migrations include the snapshot they read. */
 export type MeetingAudioConfigMutation =
   | { type: "recording"; enabled: boolean }
-  | { type: "edit"; previous: MeetingAudioConfig | null; config: MeetingAudioConfig; migration?: boolean };
+  | { type: "edit"; config: MeetingAudioConfig; migration?: false }
+  | { type: "edit"; config: MeetingAudioConfig; migration: true; previous: MeetingAudioConfig | null };
 
 /** Which side of a meeting a capture belongs to (`audio_capture_status`). */
 export type CaptureSide = "you" | "them";

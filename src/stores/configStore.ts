@@ -869,10 +869,10 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
     void persistMeetingAudioEdit({ type: "recording", enabled });
   },
   setMeetingAudioConfig: (config) => {
-    const previous = get().meetingAudioConfig;
-    const next = previous ? { ...config, recording_enabled: previous.recording_enabled } : config;
+    const current = get().meetingAudioConfig;
+    const next = current ? { ...config, recording_enabled: current.recording_enabled } : config;
     set(meetingAudioState(next));
-    void persistMeetingAudioEdit({ type: "edit", previous, config: next });
+    void persistMeetingAudioEdit({ type: "edit", config: next });
   },
   saveCustomPreset: (name) => {
     const state = useConfigStore.getState();

@@ -6,6 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultMeetingAudioConfig } from "../lib/stt/migrations";
 import type { MeetingAudioConfig } from "../lib/types";
+import { applyPreset, BUILT_IN_PRESETS } from "../settings/presets";
 import { mockMeetingAudioConfigMutation } from "../test/mockMeetingAudioConfig";
 
 const saved = vi.hoisted(() => new Map<string, unknown>());
@@ -272,6 +273,63 @@ describe("configStore: meeting recording across windows", () => {
     for (const window of [launcher, overlay]) {
       await vi.waitFor(() => expect(window.getState().meetingAudioConfig).toEqual(stored()));
     }
+  });
+
+  it.each(["you", "them"] as const)("gives the later window the exclusive engine when %s selected it first", async (first) => {
+    const base = defaultMeetingAudioConfig("macos", "en-US");
+    base.you.stt_provider = "whisper_cpp";
+    base.them.is_input_device = true;
+    saved.set("meetingAudioConfig", base);
+    const launcher = await openWindow();
+    const overlay = await openWindow();
+    delayedAudioEvents.paused = true;
+
+    const stored = () => saved.get("meetingAudioConfig") as MeetingAudioConfig;
+    const chooseWebSpeech = (window: typeof launcher, party: "you" | "them") => {
+      const previous = window.getState().meetingAudioConfig!;
+      window.getState().setMeetingAudioConfig({
+        ...previous,
+        [party]: { ...previous[party], stt_provider: "web_speech", local_model_id: undefined },
+        preset_name: null,
+      });
+    };
+    const last = first === "you" ? "them" : "you";
+    chooseWebSpeech(launcher, first);
+    await vi.waitFor(() => expect(stored()[first].stt_provider).toBe("web_speech"));
+    expect(overlay.getState().meetingAudioConfig?.[first].stt_provider).toBe("whisper_cpp");
+    chooseWebSpeech(overlay, last);
+
+    await vi.waitFor(() => expect(stored()[last].stt_provider).toBe("web_speech"));
+    expect(stored()[first].stt_provider).toBe("whisper_cpp");
+  });
+
+  it("reapplies all preset engines after another window changed one and enabled recording", async () => {
+    const free = BUILT_IN_PRESETS.find(({ id }) => id === "free")!;
+    const base = defaultMeetingAudioConfig("macos", "zh-CN");
+    base.them.native_translation = { mode: "off", target_language: "fr-FR" };
+    base.audio_mode = "online";
+    saved.set("meetingAudioConfig", { ...applyPreset(free, [], base), preset_name: null });
+    const launcher = await openWindow();
+    const overlay = await openWindow();
+    delayedAudioEvents.paused = true;
+
+    const initial = overlay.getState().meetingAudioConfig!;
+    overlay.getState().setMeetingAudioConfig({ ...initial, them: { ...initial.them, stt_provider: "soniox" } });
+    overlay.getState().setRecordingEnabled(true);
+    const stored = () => saved.get("meetingAudioConfig") as MeetingAudioConfig;
+    await vi.waitFor(() => expect(stored()).toMatchObject({ recording_enabled: true, them: { stt_provider: "soniox" } }));
+
+    const stale = launcher.getState().meetingAudioConfig!;
+    expect(stale.them.stt_provider).toBe("parakeet_tdt");
+    launcher.getState().setMeetingAudioConfig(applyPreset(free, [], stale));
+
+    await vi.waitFor(() => expect(stored().preset_name).toBe("Free"));
+    expect(stored()).toMatchObject({
+      recording_enabled: true,
+      audio_mode: "online",
+      you: { stt_provider: "web_speech", language: "zh-CN" },
+      them: { stt_provider: "parakeet_tdt", language: "zh-CN", native_translation: { target_language: "fr-FR" } },
+    });
   });
 });
 
