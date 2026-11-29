@@ -2233,8 +2233,12 @@ fn apply_default_capture_override(state: &AppState, app: &AppHandle, target: Opt
     if let Some(target) = target {
         let apply = || -> Result<bool, String> {
             let mut slot = state.capture_device_override.lock().map_err(|_| "Default microphone lock poisoned")?;
-            if slot.is_some() {
-                return Err("Previous default microphone change could not be restored".into());
+            if let Some(mut previous) = slot.take() {
+                if let Err(err) = previous.restore() {
+                    crate::stt::emit_stt_debug(app, "warn", "ipolicy", &format!(
+                        "Could not restore the previous default microphone before selecting a new one: {err}"
+                    ));
+                }
             }
             let mut device = crate::audio::device_default::DefaultCaptureOverride::new(target)?;
             let result = device.ensure();
