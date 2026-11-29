@@ -45,6 +45,24 @@ describe("prepareMath", () => {
     }
   });
 
+  it.each([
+    ["周长为$2\\pi r$，面积为$\\pi r^2$。", "周长为$$2\\pi r$$，面积为$$\\pi r^2$$。"],
+    ["对于$1 \\le i \\le n$，令$dp_i$表示前$i$个元素的最优值。", "对于$$1 \\le i \\le n$$，令$$dp_i$$表示前$$i$$个元素的最优值。"],
+    ["光速约为$3\\times10^8$米/秒，记作$c$。", "光速约为$$3\\times10^8$$米/秒，记作$$c$$。"],
+    ["答案是$2\\sqrt{2}$，即$x$的值。", "答案是$$2\\sqrt{2}$$，即$$x$$的值。"],
+    ["$2\\pi$/$T$", "$$2\\pi$$/$$T$$"],
+    ["系数为$2_{ij}$，记作$x$。", "系数为$$2_{ij}$$，记作$$x$$。"],
+  ])("normalizes each formula in %s", (input, output) => {
+    expect(prepareMath(input)).toBe(output);
+  });
+
+  it.each([
+    ["Price is $100 and formula $x$.", "Price is $100 and formula $$x$$."],
+    ["$100 万元，公式$x$", "$100 万元，公式$$x$$"],
+  ])("leaves the amount in %s as text", (input, output) => {
+    expect(prepareMath(input)).toBe(output);
+  });
+
   it("reads $ … $ as math by Pandoc's rule", () => {
     expect(prepareMath("with $x^2$ and $5")).toBe("with $$x^2$$ and $5");
     expect(prepareMath("keep \\$x\\$ literal")).toBe("keep \\$x\\$ literal");

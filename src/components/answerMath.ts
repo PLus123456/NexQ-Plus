@@ -32,6 +32,7 @@ const SETEXT_UNDERLINE = /^(?:=+|-+)[ \t]*$/;
 // A price followed by ordinary words can run right up to a second opener
 // when the formula sits in parentheses or follows text without spaces.
 const PRICE_BEFORE_PROSE = /^\d+(?:[,.]\d+)*(?:[\t \p{P}]+\p{L}{2}|[\t \p{P}]*[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])/u;
+const TEX_SYNTAX = /[\\^_{}]/;
 
 type Container = { kind: "quote" } | { kind: "list"; indent: number };
 
@@ -438,14 +439,15 @@ function convertText(text: string): string {
       }
       // A single `$`: math only by Pandoc's rule, so amounts of money stay text.
       const close = findDollarCloser(text, i, end);
-      const startsNewFormula = close !== -1 && PRICE_BEFORE_PROSE.test(text.slice(i + 1, close)) &&
+      const tex = close === -1 ? "" : text.slice(i + 1, close);
+      const startsNewFormula = close !== -1 && !TEX_SYNTAX.test(tex) && PRICE_BEFORE_PROSE.test(tex) &&
         findDollarCloser(text, close, end) !== -1;
       if (close === -1 || startsNewFormula) {
         out += "$";
         i += 1;
         continue;
       }
-      out += `$$${text.slice(i + 1, close)}$$`;
+      out += `$$${tex}$$`;
       i = close + 1;
       continue;
     }
