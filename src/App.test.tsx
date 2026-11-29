@@ -320,6 +320,24 @@ it("shows the exit instructions while archiving and replaces them if saving fail
   ]);
 });
 
+it("tells the user a quit is saving the meeting, and what a second Quit does", async () => {
+  await launchOverlayOn("team_meeting");
+  await act(async () => {
+    await listeners.get("nexq:quit_saving_meeting")?.({ payload: null });
+  });
+  expect(useToastStore.getState().toasts.find((toast) => !toast.leaving && toast.key === "quit")).toMatchObject({
+    message: expect.stringContaining("Saving the meeting."),
+    sticky: true,
+  });
+
+  await act(async () => {
+    await listeners.get("nexq:quit_saving_recording")?.({ payload: null });
+  });
+  expect(useToastStore.getState().toasts.filter((toast) => !toast.leaving && toast.key === "quit")).toEqual([
+    expect.objectContaining({ message: expect.stringContaining("Saving the recording.") }),
+  ]);
+});
+
 it("dismisses the obsolete quit instructions when the backend clears its failed quit state", async () => {
   await launchOverlayOn("team_meeting");
   await act(async () => {

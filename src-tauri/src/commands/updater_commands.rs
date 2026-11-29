@@ -28,6 +28,9 @@ const MEETING_END_LIMIT: Duration = Duration::from_secs(120);
 const QUIT_RECORDING_WAIT_LIMIT: Duration = Duration::from_secs(600);
 /// A repeated quit still gives the native recorder and database a chance to finish.
 const FORCE_QUIT_LIMIT: Duration = Duration::from_secs(5);
+/// A second Quit this soon after the first is a double press, not a request
+/// to drop what is still being saved.
+const QUIT_REPEAT_GRACE: Duration = Duration::from_secs(2);
 
 /// Passed to the installer for an install on quit. The NSIS installer
 /// forwards everything after `/ARGS` to the NexQ it relaunches (`/R`), and
@@ -53,6 +56,16 @@ const QUIT_FORCING: u8 = 4;
 const QUIT_FINISHING: u8 = 5;
 static QUIT_STATE: AtomicU8 = AtomicU8::new(QUIT_IDLE);
 static FORCE_QUIT: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// When the current quit started saving (see `QUIT_REPEAT_GRACE`).
+static QUIT_SAVING_SINCE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+fn quit_saving_for() -> Duration {
+    QUIT_SAVING_SINCE
+        .lock()
+        .ok()
+        .and_then(|since| *since)
+        .map_or(Duration::ZERO, |since| since.elapsed())
+}
 
 /// Information about an available update.
 #[derive(Debug, Clone, Serialize)]
@@ -362,12 +375,16 @@ enum QuitAction {
     Allow,
 }
 
-fn request_quit(state: &AtomicU8, explicit: bool) -> QuitAction {
+/// `saving_for`: how long the current quit has been saving. A second explicit
+/// Quit during the save forces the exit, unless it comes within
+/// `QUIT_REPEAT_GRACE` (a double press). After a failed save it forces at once.
+fn request_quit(state: &AtomicU8, explicit: bool, saving_for: Duration) -> QuitAction {
     loop {
         let current = state.load(Ordering::SeqCst);
         let (next, action) = match current {
             QUIT_IDLE => (QUIT_SAVING, QuitAction::Prepare),
-            QUIT_SAVING | QUIT_FAILED if explicit => (QUIT_FORCING, QuitAction::Force),
+            QUIT_SAVING if explicit && saving_for >= QUIT_REPEAT_GRACE => (QUIT_FORCING, QuitAction::Force),
+            QUIT_FAILED if explicit => (QUIT_FORCING, QuitAction::Force),
             QUIT_READY => return QuitAction::Allow,
             _ => return QuitAction::Wait,
         };
@@ -385,8 +402,11 @@ fn mark_quit_failed(state: &AtomicU8) -> bool {
 /// `RunEvent::ExitRequested` handler (tray Quit calls `app.exit(0)`). A
 /// window destruction can produce an implicit request, which isn't a second click.
 pub fn on_exit_requested(app: &AppHandle, api: &ExitRequestApi, code: Option<i32>) {
-    match request_quit(&QUIT_STATE, code.is_some()) {
+    match request_quit(&QUIT_STATE, code.is_some(), quit_saving_for()) {
         QuitAction::Prepare => {
+            if let Ok(mut since) = QUIT_SAVING_SINCE.lock() {
+                *since = Some(Instant::now());
+            }
             api.prevent_exit();
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
@@ -490,31 +510,41 @@ mod quit_tests {
     #[test]
     fn quit_after_a_failed_save_forces_exit() {
         let state = AtomicU8::new(QUIT_IDLE);
-        assert_eq!(request_quit(&state, true), QuitAction::Prepare);
+        assert_eq!(request_quit(&state, true, Duration::ZERO), QuitAction::Prepare);
         assert!(mark_quit_failed(&state));
-        assert_eq!(request_quit(&state, true), QuitAction::Force);
-        assert_eq!(request_quit(&state, true), QuitAction::Wait);
+        // The failure was shown: no double-press grace applies.
+        assert_eq!(request_quit(&state, true, Duration::ZERO), QuitAction::Force);
+        assert_eq!(request_quit(&state, true, Duration::ZERO), QuitAction::Wait);
+    }
+
+    #[test]
+    fn a_quick_second_quit_during_the_save_is_a_double_press() {
+        let state = AtomicU8::new(QUIT_IDLE);
+        assert_eq!(request_quit(&state, true, Duration::ZERO), QuitAction::Prepare);
+        assert_eq!(request_quit(&state, true, Duration::from_millis(300)), QuitAction::Wait);
+        assert_eq!(request_quit(&state, true, QUIT_REPEAT_GRACE - Duration::from_millis(1)), QuitAction::Wait);
+        assert_eq!(request_quit(&state, true, QUIT_REPEAT_GRACE), QuitAction::Force);
     }
 
     #[test]
     fn quit_during_recording_save_forces_exit() {
         let state = AtomicU8::new(QUIT_IDLE);
-        assert_eq!(request_quit(&state, true), QuitAction::Prepare);
-        assert_eq!(request_quit(&state, false), QuitAction::Wait);
-        assert_eq!(request_quit(&state, true), QuitAction::Force);
-        assert_eq!(request_quit(&state, true), QuitAction::Wait);
+        assert_eq!(request_quit(&state, true, Duration::ZERO), QuitAction::Prepare);
+        assert_eq!(request_quit(&state, false, QUIT_REPEAT_GRACE), QuitAction::Wait);
+        assert_eq!(request_quit(&state, true, QUIT_REPEAT_GRACE), QuitAction::Force);
+        assert_eq!(request_quit(&state, true, QUIT_REPEAT_GRACE), QuitAction::Wait);
         assert!(!mark_quit_failed(&state));
     }
 
     #[test]
     fn successful_meeting_end_clears_only_a_previous_quit_failure() {
         let state = AtomicU8::new(QUIT_IDLE);
-        assert_eq!(request_quit(&state, true), QuitAction::Prepare);
+        assert_eq!(request_quit(&state, true, Duration::ZERO), QuitAction::Prepare);
         assert!(!reset_failed_quit_state(&state));
         assert!(mark_quit_failed(&state));
         assert!(reset_failed_quit_state(&state));
-        assert_eq!(request_quit(&state, true), QuitAction::Prepare);
-        assert_eq!(request_quit(&state, true), QuitAction::Force);
+        assert_eq!(request_quit(&state, true, Duration::ZERO), QuitAction::Prepare);
+        assert_eq!(request_quit(&state, true, QUIT_REPEAT_GRACE), QuitAction::Force);
         assert!(!reset_failed_quit_state(&state));
     }
 }
@@ -526,6 +556,9 @@ async fn prepare_quit(app: &AppHandle) -> Result<(), String> {
         super::meeting_commands::active_meeting_id(&state)?
     };
     if let Some(meeting_id) = meeting_id {
+        // Ending can take a while (draining speech recognition, the overlay's
+        // save): say so, and what a second Quit does, before anything else.
+        emit_quit_notice(app, "nexq:quit_saving_meeting", QUIT_SAVING);
         end_meeting_on_quit(app, &state, &meeting_id).await?;
     }
     if state.recording_jobs.load(Ordering::SeqCst) > 0 {

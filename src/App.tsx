@@ -347,6 +347,9 @@ function App() {
   useEffect(() => {
     if (!windowLabel) return;
     const scope = createEventScope("App");
+    void scope.add((onEvent) => listen("nexq:quit_saving_meeting", onEvent), () => {
+      useToastStore.getState().setStickyToast("quit", translate("onboarding:app.quitSavingMeeting"), "info");
+    });
     void scope.add((onEvent) => listen("nexq:quit_saving_recording", onEvent), () => {
       useToastStore.getState().setStickyToast("quit", translate("onboarding:app.quitSavingRecording"), "info");
     });

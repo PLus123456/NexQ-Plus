@@ -1,6 +1,7 @@
 {
   "app": {
     "starting": "正在启动 {{appName}}…",
+    "quitSavingMeeting": "正在保存会议，完成后 {{appName}} 将自动退出。再次选择退出将立即关闭应用，未保存的内容可能丢失。",
     "quitSavingRecording": "正在保存录音，完成后 {{appName}} 将自动退出。再次选择退出可立即关闭应用。",
     "quitFailed": "未能完成保存。再次选择退出将立即关闭应用，未保存的内容可能丢失。",
     "errors": {
