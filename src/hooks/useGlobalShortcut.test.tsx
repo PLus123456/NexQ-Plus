@@ -3,7 +3,10 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { LLMProviderType, Meeting } from "../lib/types";
 
 const shortcuts = vi.hoisted(() => new Map<string, (event: { state: string }) => void>());
-const registrationControl = vi.hoisted(() => ({ failKey: "", pendingKey: "", release: null as (() => void) | null }));
+const shortcutCalls = vi.hoisted(() => [] as Array<["register" | "unregister", string]>);
+const registrationControl = vi.hoisted(() => ({
+  failKey: "", pendingKey: "", duplicateError: "", release: null as (() => void) | null,
+}));
 const captureFailure = vi.hoisted(() => ({ message: "" }));
 const registerFailure = vi.hoisted(() => ({ key: "" }));
 const emitted = vi.hoisted(() => [] as Array<[string, unknown]>);
@@ -11,12 +14,18 @@ const overlayWindow = vi.hoisted(() => ({ visible: false }));
 const invoked = vi.hoisted(() => [] as Array<[string, Record<string, unknown> | undefined]>);
 vi.mock("@tauri-apps/plugin-global-shortcut", () => ({
   register: async (key: string, handler: (event: { state: string }) => void) => {
+    shortcutCalls.push(["register", key]);
     if (key === registrationControl.failKey) throw new Error("shortcut is occupied");
     if (key === registerFailure.key) throw new Error("already registered");
+    if (registrationControl.duplicateError && shortcuts.has(key)) throw registrationControl.duplicateError;
     if (key === registrationControl.pendingKey) await new Promise<void>((resolve) => { registrationControl.release = resolve; });
     shortcuts.set(key, handler);
   },
-  unregister: async (key: string) => { shortcuts.delete(key); },
+  unregister: async (key: string) => {
+    shortcutCalls.push(["unregister", key]);
+    shortcuts.delete(key);
+  },
+  isRegistered: async (key: string) => shortcuts.has(key),
 }));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: async () => () => {},
@@ -43,7 +52,10 @@ vi.mock("@tauri-apps/api/core", () => ({
 
 const stores: Array<{ getState: () => { stopTimer: () => void } }> = [];
 
-async function mountWindow(label: "launcher" | "overlay") {
+async function mountWindow(
+  label: "launcher" | "overlay",
+  { configLoaded = true, stealthShortcut = "" } = {},
+) {
   // Static imports would share Zustand stores across the simulated webviews.
   vi.resetModules();
   vi.doMock("@tauri-apps/api/webviewWindow", () => ({
@@ -57,7 +69,7 @@ async function mountWindow(label: "launcher" | "overlay") {
   const { useGlobalShortcut } = await import("./useGlobalShortcut");
   const { useMeetingStore } = await import("../stores/meetingStore");
   const { useConfigStore } = await import("../stores/configStore");
-  useConfigStore.setState({ stealthShortcut: "", meetingAudioConfig: null });
+  useConfigStore.setState({ _loaded: configLoaded, stealthShortcut, meetingAudioConfig: null });
   stores.push(useMeetingStore);
   renderHook(() => useGlobalShortcut());
   if (label === "launcher") await waitFor(() => expect(shortcuts.has("CmdOrCtrl+,")).toBe(true));
@@ -69,9 +81,11 @@ beforeEach(() => {
   emitted.length = 0;
   overlayWindow.visible = false;
   shortcuts.clear();
+  shortcutCalls.length = 0;
   captureFailure.message = "";
   registrationControl.failKey = "";
   registrationControl.pendingKey = "";
+  registrationControl.duplicateError = "";
   registrationControl.release = null;
   registerFailure.key = "";
 });
@@ -170,6 +184,46 @@ it("leaves the Assist shortcut to the overlay", async () => {
   act(() => launcher.setState({ activeMeeting: { id: "m1" } as Meeting }));
   await new Promise((r) => setTimeout(r, 20));
   expect(shortcuts.has(DEFAULT_ASSIST_SHORTCUT)).toBe(false);
+});
+
+it.each([
+  "HotKey already registered: HotKey { key: KeyM }",
+  "Unable to register hotkey: RegisterEventHotKey failed for KeyM",
+])("replaces the previous webview's binding after a reload (%s)", async (duplicateError) => {
+  const key = "CmdOrCtrl+M";
+  const staleHandler = vi.fn();
+  shortcuts.set(key, staleHandler);
+  registrationControl.duplicateError = duplicateError;
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+
+  const launcher = await mountWindow("launcher");
+  const { useToastStore } = await import("../stores/toastStore");
+  await waitFor(() => expect(shortcutCalls.filter(([, attemptedKey]) => attemptedKey === key)).toEqual([
+    ["register", key], ["unregister", key], ["register", key],
+  ]));
+  expect(useToastStore.getState().toasts).toEqual([]);
+
+  await act(async () => { shortcuts.get(key)!({ state: "Pressed" }); });
+  await waitFor(() => expect(launcher.getState().activeMeeting?.id).toBe("shortcut-meeting"));
+  expect(staleHandler).not.toHaveBeenCalled();
+});
+
+it("waits for saved shortcuts before replacing a binding in the launcher", async () => {
+  const key = "CmdOrCtrl+Shift+H";
+  const alternate = "CmdOrCtrl+Shift+J";
+  // The overlay is using the launcher's default key for Assist in a live meeting.
+  const assistHandler = vi.fn();
+  shortcuts.set(key, assistHandler);
+  registrationControl.duplicateError = "HotKey already registered";
+
+  await mountWindow("launcher", { configLoaded: false, stealthShortcut: key });
+  expect(shortcutCalls.some(([, attemptedKey]) => attemptedKey === key)).toBe(false);
+  expect(shortcuts.get(key)).toBe(assistHandler);
+
+  const { useConfigStore } = await import("../stores/configStore");
+  act(() => useConfigStore.setState({ _loaded: true, stealthShortcut: alternate }));
+  await waitFor(() => expect(shortcuts.has(alternate)).toBe(true));
+  expect(shortcuts.get(key)).toBe(assistHandler);
 });
 
 it("shows an actionable warning when a shortcut is occupied", async () => {
@@ -310,7 +364,7 @@ describe("capture screen shortcut", () => {
   it("tells the user once, pointing to Settings, when the key can't be registered", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     registerFailure.key = "CmdOrCtrl+Shift+S";
-    const { overlay, useConfigStore } = await overlayWithProvider("claude_cli");
+    const { overlay, useConfigStore, key } = await overlayWithProvider("claude_cli");
     const { useToastStore } = await import("../stores/toastStore");
     const toasts = () => useToastStore.getState().toasts.filter((t) => t.message.includes("Settings > General"));
 
@@ -318,6 +372,7 @@ describe("capture screen shortcut", () => {
     await waitFor(() => expect(toasts()).toHaveLength(1));
     expect(toasts()[0].message).toContain("Ctrl+Shift+S");
     expect(toasts()[0].type).toBe("warning");
+    expect(shortcutCalls.filter(([, attemptedKey]) => attemptedKey === key)).toEqual([["register", key]]);
 
     // A second try (another meeting, the provider switched back) stays quiet.
     useToastStore.setState({ toasts: [] });

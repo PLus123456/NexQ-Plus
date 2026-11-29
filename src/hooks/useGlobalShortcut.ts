@@ -1,7 +1,9 @@
 import { useEffect } from "react";
 import {
+  isRegistered,
   register,
   unregister,
+  type ShortcutHandler,
 } from "@tauri-apps/plugin-global-shortcut";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { emit } from "@tauri-apps/api/event";
@@ -80,10 +82,21 @@ function registerShortcut(key: string, pressed: () => void, report = reportShort
   let registered = false;
   changeShortcut(key, async () => {
     if (released) return;
+    const handler: ShortcutHandler = (event) => {
+      if (!released && event.state === "Pressed") pressed();
+    };
     try {
-      await register(key, (event) => {
-        if (!released && event.state === "Pressed") pressed();
-      });
+      try {
+        await register(key, handler);
+      } catch (error) {
+        // A reloaded window can leave a binding with a dead JS channel behind.
+        // macOS reports a generic failure, so check the plugin's own registry.
+        if (released || !(await isRegistered(key).catch(() => false))) throw error;
+        if (released) return;
+        await unregister(key);
+        if (released) return;
+        await register(key, handler);
+      }
       registered = true;
     } catch (error) {
       if (!released) {
@@ -101,6 +114,7 @@ function registerShortcut(key: string, pressed: () => void, report = reportShort
 }
 
 export function useGlobalShortcut() {
+  const configLoaded = useConfigStore((s) => s._loaded);
   const stealthShortcut = useConfigStore((s) => s.stealthShortcut);
   const assistShortcut = useConfigStore((s) => s.assistShortcut);
   const captureShortcut = useConfigStore((s) => s.captureShortcut);
@@ -114,7 +128,7 @@ export function useGlobalShortcut() {
   // stays free for other apps the rest of the time.
   useEffect(() => {
     const key = assistShortcut;
-    if (!meetingActive || !key || windowLabel !== "overlay") return;
+    if (!configLoaded || !meetingActive || !key || windowLabel !== "overlay") return;
     if (reservedShortcutAction(key) || normalizeAccelerator(key) === normalizeAccelerator(stealthShortcut)) {
       console.warn(`[useGlobalShortcut] Assist shortcut ${key} collides with another shortcut; not registered`);
       return;
@@ -123,7 +137,7 @@ export function useGlobalShortcut() {
       const visible = useAIActionsStore.getState().configs.actions.Assist?.visible !== false;
       if (visible) void runYourAction("Assist").catch(() => {});
     });
-  }, [assistShortcut, stealthShortcut, meetingActive, windowLabel]);
+  }, [configLoaded, assistShortcut, stealthShortcut, meetingActive, windowLabel]);
 
   // Capture the screen under the mouse into the Ask box. Held only during a
   // meeting, by the overlay window, and only while the chosen AI can read
@@ -131,7 +145,7 @@ export function useGlobalShortcut() {
   // Assist and Hide from screen share win a collision.
   useEffect(() => {
     const key = captureShortcut;
-    if (!screenCaptureSupported() || !meetingActive || !canReadImages || !key) return;
+    if (!configLoaded || !screenCaptureSupported() || !meetingActive || !canReadImages || !key) return;
     if (windowLabel !== "overlay") return;
     const wanted = normalizeAccelerator(key);
     if (
@@ -143,11 +157,12 @@ export function useGlobalShortcut() {
       return;
     }
     return registerShortcut(key, () => { void captureScreenIntoAsk().catch(() => {}); }, announceCaptureShortcutFailure);
-  }, [captureShortcut, assistShortcut, stealthShortcut, meetingActive, canReadImages, windowLabel]);
+  }, [configLoaded, captureShortcut, assistShortcut, stealthShortcut, meetingActive, canReadImages, windowLabel]);
 
   // Stealth mode shortcut (user-configurable, re-registered when it changes)
   useEffect(() => {
-    if (windowLabel !== "launcher") return;
+    // The default binding may belong to the overlay in the saved configuration.
+    if (!configLoaded || windowLabel !== "launcher") return;
     const key = stealthShortcut;
     // Never take over a built-in shortcut (e.g. a binding saved before it was
     // reserved): registering it would unregister that action's handler.
@@ -156,7 +171,7 @@ export function useGlobalShortcut() {
       return;
     }
     return registerShortcut(key, () => { void toggleStealthMode().catch(() => {}); });
-  }, [stealthShortcut, windowLabel]);
+  }, [configLoaded, stealthShortcut, windowLabel]);
 
   // Global shortcuts (work even when window is not focused)
   useEffect(() => {
