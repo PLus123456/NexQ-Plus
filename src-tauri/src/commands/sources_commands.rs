@@ -40,8 +40,10 @@ use tauri_plugin_store::StoreExt;
 /// tests).
 pub trait SecretStore {
     fn get(&self, id: &str) -> Option<String>;
-    fn get_for_update(&self, id: &str) -> Option<String> {
-        self.get(id)
+    /// The value an update replaces. An error is not "no value": without the
+    /// old value a failed save couldn't put it back.
+    fn get_for_update(&self, id: &str) -> Result<Option<String>, String> {
+        Ok(self.get(id))
     }
     fn set(&self, id: &str, value: &str) -> Result<(), String>;
     fn delete(&self, id: &str);
@@ -61,8 +63,8 @@ impl SecretStore for SystemSecrets {
         self.0.get_key(id).ok().flatten()
     }
 
-    fn get_for_update(&self, id: &str) -> Option<String> {
-        self.0.get_key_for_update(id).ok().flatten()
+    fn get_for_update(&self, id: &str) -> Result<Option<String>, String> {
+        self.0.get_key_for_update(id)
     }
 
     fn set(&self, id: &str, value: &str) -> Result<(), String> {
@@ -95,7 +97,15 @@ fn forget_leftovers(store: &dyn SecretStore, secrets: &[SecretValue]) {
 fn store_secrets<'a>(store: &dyn SecretStore, secrets: &'a [SecretValue]) -> Result<Vec<(&'a str, Option<String>)>, String> {
     let mut written = Vec::new();
     for secret in secrets {
-        let previous = store.get_for_update(&secret.credential_id);
+        // Don't write over a value that couldn't be read: a later failure
+        // would delete the slot instead of putting the old value back.
+        let previous = match store.get_for_update(&secret.credential_id) {
+            Ok(previous) => previous,
+            Err(e) => {
+                restore_secrets(store, written);
+                return Err(crate::i18n::messages::credential_save_failed(crate::i18n::current_ui_language(), e));
+            }
+        };
         if let Err(e) = store.set(&secret.credential_id, &secret.value) {
             restore_secrets(store, written);
             return Err(crate::i18n::messages::credential_save_failed(crate::i18n::current_ui_language(), e));
@@ -680,7 +690,7 @@ fn save_form(
     taken_keys: &[String],
     old: Option<&McpServer>,
 ) -> Result<McpServer, String> {
-    let build = build_form_server(form, taken_keys, old, &|id| store.get_for_update(id).is_some())?;
+    let build = build_form_server(form, taken_keys, old, &|id| matches!(store.get_for_update(id), Ok(Some(_))))?;
     if old.is_none() {
         forget_leftovers(store, &build.secrets);
     }
@@ -710,7 +720,7 @@ pub fn save_mcp_server_form(
         None => None,
     };
     let store = SystemSecrets::new();
-    let build = build_form_server(&form, &saved_keys(&state), old.as_ref(), &|id| store.get_for_update(id).is_some())?;
+    let build = build_form_server(&form, &saved_keys(&state), old.as_ref(), &|id| matches!(store.get_for_update(id), Ok(Some(_))))?;
     let draft = PendingMcpServer::new(build.server, build.secrets, old);
     reserve_servers(&state, vec![draft]).map(|mut servers| servers.remove(0))
 }
@@ -1024,11 +1034,20 @@ mod tests {
         values: Mutex<HashMap<String, String>>,
         /// `set` fails for this id.
         fail_on: Option<String>,
+        /// Reading the old value fails for this id.
+        unreadable: Option<String>,
     }
 
     impl SecretStore for MemoryStore {
         fn get(&self, id: &str) -> Option<String> {
             self.values.lock().unwrap().get(id).cloned()
+        }
+
+        fn get_for_update(&self, id: &str) -> Result<Option<String>, String> {
+            if self.unreadable.as_deref() == Some(id) {
+                return Err("keychain read refused".into());
+            }
+            Ok(self.get(id))
         }
 
         fn set(&self, id: &str, value: &str) -> Result<(), String> {
@@ -1255,6 +1274,21 @@ mod tests {
         assert!(store_secrets(&store, &secrets).is_err());
         assert_eq!(store.get("mcp:a:API_KEY").as_deref(), Some("old"));
         assert_eq!(store.get("mcp:c:API_KEY"), None);
+    }
+
+    #[test]
+    fn an_unreadable_old_secret_is_not_overwritten() {
+        let store = MemoryStore { unreadable: Some("mcp:b:API_KEY".into()), ..Default::default() };
+        store.set("mcp:a:API_KEY", "old a").unwrap();
+        store.set("mcp:b:API_KEY", "old b").unwrap();
+        let secrets = vec![
+            SecretValue { credential_id: "mcp:a:API_KEY".into(), value: "new a".into() },
+            SecretValue { credential_id: "mcp:b:API_KEY".into(), value: "new b".into() },
+        ];
+        assert!(store_secrets(&store, &secrets).is_err());
+        // Nothing written over the unreadable value, and the earlier write undone.
+        assert_eq!(store.get("mcp:b:API_KEY").as_deref(), Some("old b"));
+        assert_eq!(store.get("mcp:a:API_KEY").as_deref(), Some("old a"));
     }
 
     const CLAUDE_JSON: &str = r#"{"mcpServers":{
