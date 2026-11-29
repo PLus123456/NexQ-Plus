@@ -173,6 +173,16 @@ pub fn output_fallback(lang: UiLanguage, device_id: &str) -> String {
     )
 }
 
+// ---- speech recognition (stt/soniox.rs) ----
+
+pub fn soniox_keychain_unreadable(lang: UiLanguage, e: impl Display) -> String {
+    pick(
+        lang,
+        format!("Couldn't read the Soniox key from the keychain ({e}). Allow {APP_NAME} to use the keychain, then start the meeting again."),
+        format!("无法从钥匙串读取 Soniox 密钥（{e}）。请允许 {APP_NAME} 访问钥匙串，然后重新开始会议。"),
+    )
+}
+
 // ---- personal sources: commands (commands/sources_commands.rs) ----
 
 pub fn credential_save_failed(lang: UiLanguage, e: impl Display) -> String {

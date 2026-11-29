@@ -74,9 +74,16 @@ impl CredentialManager {
 
     /// Reads the previous value for an explicit credential update.
     pub(crate) fn get_key_for_update(&self, provider: &str) -> Result<Option<String>, String> {
+        self.get_key_interactive(provider)
+    }
+
+    /// Reads a key for something the user just started, such as a meeting.
+    /// Unlike `get_key`, macOS asks again even right after a refused prompt,
+    /// so a meeting never starts without its STT key because of one.
+    pub fn get_key_interactive(&self, provider: &str) -> Result<Option<String>, String> {
         let provider = Self::normalize_provider(provider);
         #[cfg(target_os = "macos")]
-        let key = backend::credential_read_for_update(&provider)?;
+        let key = backend::credential_read_interactive(&provider)?;
         #[cfg(not(target_os = "macos"))]
         let key = backend::credential_read(&provider)?;
         Ok(key.filter(|value| !value.is_empty()))

@@ -24,6 +24,10 @@ use security_framework::passwords::{
 
 /// `errSecItemNotFound`.
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+/// `errSecUserCanceled`: the user cancelled the keychain prompt.
+const ERR_SEC_USER_CANCELED: i32 = -128;
+/// `errSecAuthFailed`: the user didn't allow access (wrong or no password).
+const ERR_SEC_AUTH_FAILED: i32 = -25293;
 
 const VAULT_ACCOUNT: &str = "vault";
 const READ_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
@@ -32,9 +36,23 @@ fn service_name(account: &str) -> String {
     format!("{}{}", super::SERVICE_PREFIX, account)
 }
 
+/// A failed read of an item. `refused` when the user turned the keychain
+/// prompt down, the one failure worth not asking about again right away.
+#[derive(Debug, Clone, PartialEq)]
+struct ItemError {
+    message: String,
+    refused: bool,
+}
+
+impl ItemError {
+    fn other(message: impl Into<String>) -> Self {
+        Self { message: message.into(), refused: false }
+    }
+}
+
 /// Generic-password items by account: the login keychain, or a map in tests.
 trait Items {
-    fn get(&self, account: &str) -> Result<Option<Vec<u8>>, String>;
+    fn get(&self, account: &str) -> Result<Option<Vec<u8>>, ItemError>;
     fn set(&self, account: &str, data: &[u8]) -> Result<(), String>;
     /// Removing a missing item is not an error.
     fn remove(&self, account: &str) -> Result<(), String>;
@@ -43,11 +61,14 @@ trait Items {
 struct Keychain;
 
 impl Items for Keychain {
-    fn get(&self, account: &str) -> Result<Option<Vec<u8>>, String> {
+    fn get(&self, account: &str) -> Result<Option<Vec<u8>>, ItemError> {
         match get_generic_password(&service_name(account), account) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
-            Err(e) => Err(format!("Keychain read failed for {}: {}", account, e)),
+            Err(e) => Err(ItemError {
+                message: format!("Keychain read failed for {}: {}", account, e),
+                refused: matches!(e.code(), ERR_SEC_USER_CANCELED | ERR_SEC_AUTH_FAILED),
+            }),
         }
     }
 
@@ -80,8 +101,12 @@ struct ReadFailure {
 
 #[derive(Clone, Copy)]
 enum ReadMode {
+    /// Reads that run on their own (question detection, translation): they
+    /// don't ask again while a refusal cools down.
     Background,
-    UserWrite,
+    /// Something the user just did (saving a key, starting a meeting): it
+    /// may ask again even right after a refusal.
+    UserAction,
 }
 
 struct Cache {
@@ -117,7 +142,7 @@ impl<I: Items> Vault<I> {
             let keys = Self::read_item(read_failures, VAULT_ACCOUNT, mode, || {
                 match self.items.get(VAULT_ACCOUNT)? {
                     Some(bytes) => serde_json::from_slice(&bytes)
-                        .map_err(|_| "The keychain vault is not valid JSON".to_string()),
+                        .map_err(|_| ItemError::other("The keychain vault is not valid JSON")),
                     None => Ok(BTreeMap::new()),
                 }
             })?;
@@ -126,32 +151,38 @@ impl<I: Items> Vault<I> {
         f(&self.items, known.as_mut().expect("read above"), read_failures)
     }
 
-    /// Reuse a failed background read until it expires. A settings write
-    /// may immediately retry because it needs the vault or the old value.
+    /// After the user turns a prompt down, background reads give the same
+    /// answer until the cooldown ends instead of asking again. Other errors
+    /// (a locked keychain that can't prompt, say) are retried every time,
+    /// and a user action always asks.
     fn read_item<T>(
         read_failures: &mut BTreeMap<String, ReadFailure>,
         account: &str,
         mode: ReadMode,
-        read: impl FnOnce() -> Result<T, String>,
+        read: impl FnOnce() -> Result<T, ItemError>,
     ) -> Result<T, String> {
         if matches!(mode, ReadMode::Background) {
             if let Some(failure) = read_failures.get(account).filter(|failure| Instant::now() < failure.retry_at) {
                 return Err(failure.error.clone());
             }
         }
-        let result = read();
-        match &result {
-            Ok(_) => {
+        match read() {
+            Ok(value) => {
                 read_failures.remove(account);
+                Ok(value)
             }
             Err(error) => {
-                read_failures.insert(account.to_string(), ReadFailure {
-                    error: error.clone(),
-                    retry_at: Instant::now() + READ_FAILURE_COOLDOWN,
-                });
+                if error.refused {
+                    read_failures.insert(account.to_string(), ReadFailure {
+                        error: error.message.clone(),
+                        retry_at: Instant::now() + READ_FAILURE_COOLDOWN,
+                    });
+                } else {
+                    read_failures.remove(account);
+                }
+                Err(error.message)
             }
         }
-        result
     }
 
     /// Saves the vault with `provider` set to `key` (empty: deleted).
@@ -179,7 +210,7 @@ impl<I: Items> Vault<I> {
     }
 
     fn write(&self, provider: &str, key: &str) -> Result<(), String> {
-        self.with_known(ReadMode::UserWrite, |items, known, read_failures| {
+        self.with_known(ReadMode::UserAction, |items, known, read_failures| {
             Self::put(items, known, provider, key)?;
             read_failures.remove(provider);
             Self::remove_old(items, known, provider);
@@ -202,7 +233,7 @@ impl<I: Items> Vault<I> {
             let Some(key) = Self::read_item(read_failures, provider, mode, || {
                 items.get(provider)?
                     .map(|bytes| String::from_utf8(bytes)
-                        .map_err(|_| format!("Keychain item for {provider} is not valid UTF-8")))
+                        .map_err(|_| ItemError::other(format!("Keychain item for {provider} is not valid UTF-8"))))
                     .transpose()
             })? else {
                 known.absent.insert(provider.to_string());
@@ -221,7 +252,7 @@ impl<I: Items> Vault<I> {
 
     /// Deleting a missing key is not an error.
     fn delete(&self, provider: &str) -> Result<(), String> {
-        self.with_known(ReadMode::UserWrite, |items, known, read_failures| {
+        self.with_known(ReadMode::UserAction, |items, known, read_failures| {
             if !known.keys.get(provider).is_some_and(|k| k.is_empty()) {
                 Self::put(items, known, provider, "")?;
             }
@@ -242,8 +273,10 @@ pub fn credential_read(provider: &str) -> Result<Option<String>, String> {
     VAULT.read(provider)
 }
 
-pub fn credential_read_for_update(provider: &str) -> Result<Option<String>, String> {
-    VAULT.read_with_mode(provider, ReadMode::UserWrite)
+/// Read a credential for something the user just did (saving a key,
+/// starting a meeting): asks again even while a refusal cools down.
+pub fn credential_read_interactive(provider: &str) -> Result<Option<String>, String> {
+    VAULT.read_with_mode(provider, ReadMode::UserAction)
 }
 
 /// Delete a credential. Deleting a missing item is not an error.
@@ -262,11 +295,11 @@ mod tests {
     struct Memory {
         items: RefCell<HashMap<String, Vec<u8>>>,
         reads: RefCell<HashMap<String, usize>>,
-        read_errors: RefCell<HashMap<String, String>>,
+        read_errors: RefCell<HashMap<String, ItemError>>,
     }
 
     impl Items for Memory {
-        fn get(&self, account: &str) -> Result<Option<Vec<u8>>, String> {
+        fn get(&self, account: &str) -> Result<Option<Vec<u8>>, ItemError> {
             *self.reads.borrow_mut().entry(account.to_string()).or_default() += 1;
             if let Some(error) = self.read_errors.borrow().get(account) {
                 return Err(error.clone());
@@ -303,8 +336,47 @@ mod tests {
         vault.items.reads.borrow().get(account).copied().unwrap_or(0)
     }
 
+    /// The user turns the keychain prompt down.
     fn deny_read(vault: &Vault<Memory>, account: &str) {
-        vault.items.read_errors.borrow_mut().insert(account.to_string(), "Access denied".to_string());
+        vault.items.read_errors.borrow_mut().insert(
+            account.to_string(),
+            ItemError { message: "Access denied".to_string(), refused: true },
+        );
+    }
+
+    /// A read fails without the user saying no (a keychain that can't prompt).
+    fn fail_read(vault: &Vault<Memory>, account: &str) {
+        vault.items.read_errors.borrow_mut().insert(
+            account.to_string(),
+            ItemError::other("User interaction is not allowed"),
+        );
+    }
+
+    #[test]
+    fn a_read_error_that_is_not_a_refusal_is_retried_at_once() {
+        let vault = Vault::new(memory(&[(VAULT_ACCOUNT, r#"{"soniox_us":"sx"}"#)]));
+        fail_read(&vault, VAULT_ACCOUNT);
+        assert!(vault.read("soniox_us").is_err());
+        vault.items.read_errors.borrow_mut().remove(VAULT_ACCOUNT);
+
+        assert_eq!(vault.read("soniox_us").unwrap().as_deref(), Some("sx"));
+        assert_eq!(reads(&vault, VAULT_ACCOUNT), 2);
+    }
+
+    #[test]
+    fn starting_a_meeting_asks_again_while_a_refusal_cools_down() {
+        let vault = Vault::new(memory(&[(VAULT_ACCOUNT, r#"{"soniox_us":"sx","openai":"sk-o"}"#)]));
+        deny_read(&vault, VAULT_ACCOUNT);
+        let denied = vault.read("openai").unwrap_err();
+        vault.items.read_errors.borrow_mut().remove(VAULT_ACCOUNT);
+        assert_eq!(vault.read("soniox_us"), Err(denied));
+
+        let key = vault.read_with_mode("soniox_us", ReadMode::UserAction).unwrap();
+        assert_eq!(key.as_deref(), Some("sx"));
+        assert_eq!(reads(&vault, VAULT_ACCOUNT), 2);
+        // Once allowed, background reads use the vault this run has read.
+        assert_eq!(vault.read("openai").unwrap().as_deref(), Some("sk-o"));
+        assert_eq!(reads(&vault, VAULT_ACCOUNT), 2);
     }
 
     #[test]
@@ -353,7 +425,7 @@ mod tests {
         vault.items.read_errors.borrow_mut().remove("deepl");
         assert_eq!(vault.read("deepl"), Err(denied));
 
-        let previous = vault.read_with_mode("deepl", ReadMode::UserWrite).unwrap();
+        let previous = vault.read_with_mode("deepl", ReadMode::UserAction).unwrap();
         assert_eq!(previous.as_deref(), Some("previous"));
         assert_eq!(reads(&vault, "deepl"), 2);
     }

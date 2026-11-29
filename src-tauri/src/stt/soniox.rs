@@ -228,11 +228,15 @@ impl SonioxSTT {
 
     /// The keys of the regions this config may use: their own keychain slots,
     /// plus the old `soniox` key (given to `new`) for its region (`legacy_region`).
-    fn read_region_keys(&self) -> RegionKeys {
+    /// Also the first keychain error, so a refused prompt isn't reported as a
+    /// missing key. The meeting is the user's doing, so the keychain may ask
+    /// again even right after a refusal.
+    fn read_region_keys(&self) -> (RegionKeys, Option<String>) {
         if let Some(keys) = &self.region_keys {
-            return keys.clone();
+            return (keys.clone(), None);
         }
         let mut per_region = std::collections::HashMap::new();
+        let mut keychain_error = None;
         let credentials = self
             .app_handle
             .as_ref()
@@ -241,17 +245,25 @@ impl SonioxSTT {
         if let Some(credentials) = credentials {
             if let Ok(cred) = credentials.lock() {
                 for (region, slot) in RegionKeys::slots_needed(&self.config) {
-                    if let Ok(Some(key)) = cred.get_key(&slot) {
-                        per_region.insert(region.to_string(), key);
+                    match cred.get_key_interactive(&slot) {
+                        Ok(Some(key)) => {
+                            per_region.insert(region.to_string(), key);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            log::warn!("SonioxSTT: couldn't read the {slot} key from the keychain: {error}");
+                            keychain_error.get_or_insert(error);
+                        }
                     }
                 }
             }
         }
-        RegionKeys {
+        let keys = RegionKeys {
             per_region,
             legacy: self.api_key.clone(),
             legacy_region: self.config.legacy_region().to_string(),
-        }
+        };
+        (keys, keychain_error)
     }
 
     /// The start message for this party (also validates the extra parameters).
@@ -301,13 +313,19 @@ impl STTProvider for SonioxSTT {
         if self.session.is_some() {
             return Err("Stream already active".into());
         }
-        let keys = self.read_region_keys();
+        let (keys, keychain_error) = self.read_region_keys();
         let usable = if self.config.uses_custom_endpoint() {
             keys.key_for(self.config.fixed_region()).is_some()
         } else {
             self.config.allowed_regions().iter().any(|r| keys.key_for(r).is_some())
         };
         if !usable {
+            if let Some(error) = keychain_error {
+                return Err(crate::i18n::messages::soniox_keychain_unreadable(
+                    crate::i18n::current_ui_language(),
+                    error,
+                ).into());
+            }
             return Err("No Soniox key for the regions this setup may use — add one in Settings → STT → Soniox".into());
         }
         if self.config.model.trim().is_empty() {

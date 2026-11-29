@@ -2203,13 +2203,19 @@ fn is_multilingual_whisper_model(model: &str) -> bool {
     )
 }
 
-/// Read an API key directly from the credential store (Windows Credential Manager).
-/// This bypasses the STTRouter, which only has keys when set_stt_provider() was called.
-/// Per-party mode never calls set_stt_provider(), so we read credentials directly.
+/// Read an API key directly from the credential store. This bypasses the
+/// STTRouter, which only has keys when set_stt_provider() was called; per-party
+/// mode never calls set_stt_provider(). The user is starting a capture, so the
+/// keychain may ask again even right after its prompt was turned down.
 fn get_credential_key(state: &AppState, provider: &str) -> Option<String> {
-    state.credentials.as_ref()
-        .and_then(|cred_arc| cred_arc.lock().ok())
-        .and_then(|cred| cred.get_key(provider).ok().flatten())
+    let cred = state.credentials.as_ref()?.lock().ok()?;
+    match cred.get_key_interactive(provider) {
+        Ok(key) => key,
+        Err(error) => {
+            log::warn!("Couldn't read the {provider} key from the keychain: {error}");
+            None
+        }
+    }
 }
 
 /// Get the current Deepgram config from the STT router.
