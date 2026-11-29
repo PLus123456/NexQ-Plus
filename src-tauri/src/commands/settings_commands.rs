@@ -32,10 +32,18 @@ fn edit_meeting_audio_config(
     legacy_recording: Option<bool>,
     migration: bool,
 ) -> Option<Map<String, Value>> {
-    // Two windows can load concurrently. A migration may only replace the
-    // snapshot it read, so it cannot undo a user edit made during startup.
-    if migration && saved != previous {
-        return None;
+    // Reject a stale migration after an audio edit. Recording is independent
+    // and is carried over from the latest saved value below.
+    if migration {
+        let audio_settings = |snapshot: Option<&Map<String, Value>>| {
+            snapshot.cloned().map(|mut config| {
+                config.remove("recording_enabled");
+                config
+            })
+        };
+        if audio_settings(saved) != audio_settings(previous) {
+            return None;
+        }
     }
     let recording = saved
         .and_then(|config| config.get("recording_enabled"))
@@ -224,6 +232,21 @@ mod tests {
         }));
 
         assert_eq!(edit_meeting_audio_config(Some(&saved), Some(&previous), migration, None, true), None);
+    }
+
+    #[test]
+    fn migration_adds_a_missing_language_after_only_recording_changed() {
+        let previous = object(json!({ "them": { "stt_provider": "whisper_cpp" }, "recording_enabled": false }));
+        let saved = object(json!({ "them": { "stt_provider": "whisper_cpp" }, "recording_enabled": true }));
+        let migration = object(json!({
+            "them": { "stt_provider": "whisper_cpp", "language": "en-US" }, "recording_enabled": false,
+        }));
+
+        let result = edit_meeting_audio_config(Some(&saved), Some(&previous), migration, Some(false), true).unwrap();
+
+        assert_eq!(Value::Object(result), json!({
+            "them": { "stt_provider": "whisper_cpp", "language": "en-US" }, "recording_enabled": true,
+        }));
     }
 
     #[test]

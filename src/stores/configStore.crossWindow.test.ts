@@ -5,7 +5,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultMeetingAudioConfig } from "../lib/stt/migrations";
-import type { MeetingAudioConfig } from "../lib/types";
+import type { MeetingAudioConfig, MeetingAudioConfigMutation } from "../lib/types";
 import { applyPreset, BUILT_IN_PRESETS } from "../settings/presets";
 import { mockMeetingAudioConfigMutation } from "../test/mockMeetingAudioConfig";
 
@@ -13,6 +13,7 @@ const saved = vi.hoisted(() => new Map<string, unknown>());
 const keyListeners = vi.hoisted(() => [] as Array<{ key: string; cb: (v: unknown) => void }>);
 const delayedAudioEvents = vi.hoisted(() => ({ paused: false, values: [] as unknown[] }));
 const invoke = vi.hoisted(() => vi.fn(async (_cmd: string, _args?: unknown): Promise<unknown> => null));
+let beforeAudioMigration: (() => Promise<void>) | undefined;
 
 function writeSetting(key: string, value: unknown) {
   saved.set(key, structuredClone(value));
@@ -36,9 +37,16 @@ vi.mock("@tauri-apps/plugin-store", () => ({
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: async (cmd: string, args?: unknown) => cmd === "mutate_meeting_audio_config"
-    ? mockMeetingAudioConfigMutation(saved, args, writeSetting)
-    : invoke(cmd, args),
+  invoke: async (cmd: string, args?: unknown) => {
+    if (cmd !== "mutate_meeting_audio_config") return invoke(cmd, args);
+    const { mutation } = args as { mutation: MeetingAudioConfigMutation };
+    if (mutation.type === "edit" && mutation.migration && beforeAudioMigration) {
+      const before = beforeAudioMigration;
+      beforeAudioMigration = undefined;
+      await before();
+    }
+    return mockMeetingAudioConfigMutation(saved, args, writeSetting);
+  },
 }));
 
 /** A window: a fresh module graph (own Zustand store) that has loaded its config. */
@@ -199,6 +207,7 @@ describe("configStore: meeting recording across windows", () => {
   });
 
   afterEach(() => {
+    beforeAudioMigration = undefined;
     delayedAudioEvents.paused = false;
     delayedAudioEvents.values.length = 0;
     vi.restoreAllMocks();
@@ -239,6 +248,26 @@ describe("configStore: meeting recording across windows", () => {
     for (const { key, cb } of keyListeners) if (key === "recordingEnabled") cb(false);
 
     expect(launcher.getState().recordingEnabled).toBe(true);
+  });
+
+  it("fills in a missing party language if another window only toggles recording during load", async () => {
+    const overlay = await openWindow();
+    const oldConfig = defaultMeetingAudioConfig("macos", "en-US");
+    delete oldConfig.them.language;
+    saved.set("meetingAudioConfig", oldConfig);
+    const stored = () => saved.get("meetingAudioConfig") as MeetingAudioConfig;
+    beforeAudioMigration = async () => {
+      expect(stored().them.language).toBeUndefined();
+      overlay.getState().setRecordingEnabled(true);
+      await vi.waitFor(() => expect(stored().recording_enabled).toBe(true));
+    };
+
+    const launcher = await openWindow();
+
+    const migrated = { recording_enabled: true, them: { language: "en-US" } };
+    expect(stored()).toMatchObject(migrated);
+    expect(launcher.getState().meetingAudioConfig).toMatchObject(migrated);
+    await vi.waitFor(() => expect(overlay.getState().meetingAudioConfig).toMatchObject(migrated));
   });
 
   it.each(["language", "recording"])("keeps both changes when %s is saved before the other window hears about it", async (first) => {

@@ -14,8 +14,12 @@ export function mockMeetingAudioConfigMutation(
     write("recordingEnabled", mutation.enabled);
     return config;
   }
-  if (mutation.migration && JSON.stringify(mutation.previous) !== JSON.stringify(current ?? null)) {
-    return current ?? null;
+  if (mutation.migration) {
+    const audioSettings = (config: MeetingAudioConfig | null | undefined) =>
+      config ? { ...config, recording_enabled: undefined } : null;
+    if (JSON.stringify(audioSettings(mutation.previous)) !== JSON.stringify(audioSettings(current))) {
+      return current ?? null;
+    }
   }
   const legacy = store.get("recordingEnabled") as boolean | undefined;
   const config = { ...mutation.config, recording_enabled: current?.recording_enabled ?? legacy ?? mutation.config.recording_enabled };
