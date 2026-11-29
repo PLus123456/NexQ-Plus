@@ -440,7 +440,10 @@ function convertText(text: string): string {
       // A single `$`: math only by Pandoc's rule, so amounts of money stay text.
       const close = findDollarCloser(text, i, end);
       const tex = close === -1 ? "" : text.slice(i + 1, close);
-      const startsNewFormula = close !== -1 && !TEX_SYNTAX.test(tex) && PRICE_BEFORE_PROSE.test(tex) &&
+      // TeX can look like punctuation followed by prose, as in 2\pi.
+      // Once ordinary words begin, later Markdown punctuation is just text.
+      const pricePrefix = PRICE_BEFORE_PROSE.exec(tex)?.[0];
+      const startsNewFormula = close !== -1 && pricePrefix !== undefined && !TEX_SYNTAX.test(pricePrefix) &&
         findDollarCloser(text, close, end) !== -1;
       if (close === -1 || startsNewFormula) {
         out += "$";

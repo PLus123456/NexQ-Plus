@@ -59,6 +59,8 @@ describe("prepareMath", () => {
   it.each([
     ["Price is $100 and formula $x$.", "Price is $100 and formula $$x$$."],
     ["$100 万元，公式$x$", "$100 万元，公式$$x$$"],
+    ["价格为$100 万元（_原价_），公式$x$。", "价格为$100 万元（_原价_），公式$$x$$。"],
+    ["Price is $100 in pkg_name, formula$x$.", "Price is $100 in pkg_name, formula$$x$$."],
   ])("leaves the amount in %s as text", (input, output) => {
     expect(prepareMath(input)).toBe(output);
   });
