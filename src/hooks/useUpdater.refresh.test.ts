@@ -128,6 +128,26 @@ describe("an update is already downloaded and a newer one comes out", () => {
     expect(state().version).toBe("2.33.0");
   });
 
+  it("waits for a slow check and a download that takes more than two minutes", async () => {
+    vi.useFakeTimers();
+    ready();
+    const newer = info("2.34.0");
+    checkForUpdate.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(newer), 29_000)));
+    downloadUpdate.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve(newer), 140_000)));
+
+    const run = refreshReadyUpdate();
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(state().refresh).toBe("downloading");
+    await vi.advanceTimersByTimeAsync(130_000);
+    expect(state().version).toBe("2.33.0");
+    expect(state().refresh).toBe("downloading");
+    await vi.advanceTimersByTimeAsync(10_000);
+    await run;
+
+    expect(state().version).toBe("2.34.0");
+    expect(state().refresh).toBe("idle");
+  });
+
   it("doesn't start a second check while one is running", async () => {
     ready();
     checkForUpdate.mockReturnValue(new Promise(() => {}));

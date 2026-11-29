@@ -51,8 +51,8 @@ const CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000; // 4 hours
 
 export { MEETING_END_TIMEOUT_MS };
 
-/** Never hold up an install for longer than this waiting on GitHub. */
-export const UPDATE_CHECK_LIMIT_MS = 8_000;
+/** IPC fallback, with headroom for Rust's 30-second check and response. */
+export const UPDATE_CHECK_LIMIT_MS = 35_000;
 const DOWNLOAD_ALREADY_IN_PROGRESS = "An update download is already in progress";
 
 export { RELEASES_URL };

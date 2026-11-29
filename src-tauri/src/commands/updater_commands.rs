@@ -5,9 +5,12 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tauri::{command, AppHandle, Emitter, ExitRequestApi, Listener, Manager, State};
 use tauri_plugin_store::StoreExt;
-use tauri_plugin_updater::{Update, UpdaterExt};
+use tauri_plugin_updater::{Update, Updater, UpdaterExt};
 
 use crate::state::AppState;
+
+mod download;
+use download::{download_with_timeout, with_download_slot};
 
 /// Plugin-store file and keys for the updater preferences ("Automatic updates",
 /// "Skip this version"). Written by the frontend (`useUpdater`); read at quit.
@@ -15,8 +18,7 @@ const SETTINGS_STORE: &str = "nexq-settings.json";
 const AUTO_UPDATE_KEY: &str = "auto_update";
 const SKIPPED_VERSION_KEY: &str = "skipped_version";
 
-const UPDATE_CHECK_LIMIT: Duration = Duration::from_secs(8);
-const UPDATE_DOWNLOAD_LIMIT: Duration = Duration::from_secs(120);
+const UPDATE_CHECK_LIMIT: Duration = Duration::from_secs(30);
 /// How long Restart waits for the last recording to finish saving.
 const RECORDING_WAIT_LIMIT: Duration = Duration::from_secs(120);
 /// A quit during startup waits for capture to connect and drain before saving.
@@ -91,6 +93,10 @@ async fn check_latest(app: &AppHandle) -> Result<Option<Update>, String> {
     let updater = app
         .updater()
         .map_err(|e| format!("Failed to get updater: {}", e))?;
+    check_with_timeout(&updater).await
+}
+
+async fn check_with_timeout(updater: &Updater) -> Result<Option<Update>, String> {
     tokio::time::timeout(UPDATE_CHECK_LIMIT, updater.check())
         .await
         .map_err(|_| "Checking for an update timed out".to_string())?
@@ -106,21 +112,28 @@ pub async fn download_update(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<UpdateInfo, String> {
-    let _download = state
-        .update_download
-        .try_lock()
-        .map_err(|_| "An update download is already in progress".to_string())?;
-    let result = tokio::time::timeout(UPDATE_DOWNLOAD_LIMIT, download_into_pending(&app, &state))
-        .await
-        .unwrap_or_else(|_| Err("Downloading the update timed out".to_string()));
-    let _ = match &result {
-        Ok(info) => app.emit("update_downloaded", info),
-        Err(message) => app.emit(
-            "update_download_failed",
-            serde_json::json!({ "message": message }),
-        ),
-    };
-    result
+    with_download_slot(
+        &state.update_download,
+        async {
+            let result = download_into_pending(&app, &state).await;
+            match &result {
+                Ok(info) => {
+                    let _ = app.emit("update_downloaded", info);
+                }
+                Err(message) => report_download_failure(&app, message),
+            }
+            result
+        },
+        || report_download_failure(&app, "Downloading the update was cancelled"),
+    )
+    .await
+}
+
+fn report_download_failure(app: &AppHandle, message: &str) {
+    let _ = app.emit(
+        "update_download_failed",
+        serde_json::json!({ "message": message }),
+    );
 }
 
 async fn download_into_pending(app: &AppHandle, state: &AppState) -> Result<UpdateInfo, String> {
@@ -140,21 +153,25 @@ async fn download_into_pending(app: &AppHandle, state: &AppState) -> Result<Upda
 
     let _ = app.emit("update_download_started", &info);
     let progress_app = app.clone();
-    let bytes = update
-        .download(
-            move |chunk_length, content_length| {
-                let _ = progress_app.emit(
-                    "update_download_progress",
-                    serde_json::json!({
-                        "chunk_length": chunk_length,
-                        "content_length": content_length,
-                    }),
-                );
-            },
-            || {},
-        )
-        .await
-        .map_err(|e| format!("Failed to download update: {}", e))?;
+    let bytes = download_with_timeout(|progress| async {
+        update
+            .download(
+                move |chunk_length, content_length| {
+                    progress.received(chunk_length);
+                    let _ = progress_app.emit(
+                        "update_download_progress",
+                        serde_json::json!({
+                            "chunk_length": chunk_length,
+                            "content_length": content_length,
+                        }),
+                    );
+                },
+                || {},
+            )
+            .await
+            .map_err(|e| format!("Failed to download update: {e}"))
+    })
+    .await?;
 
     log::info!(
         "Update v{} downloaded ({} bytes)",
@@ -186,10 +203,9 @@ async fn quit_variant(app: &AppHandle, version: &str) -> Option<Update> {
     let checked = match app
         .updater_builder()
         .installer_arg(POST_UPDATE_QUIT_ARG)
-        .timeout(UPDATE_CHECK_LIMIT)
         .build()
     {
-        Ok(updater) => updater.check().await.map_err(|e| e.to_string()),
+        Ok(updater) => check_with_timeout(&updater).await,
         Err(e) => Err(e.to_string()),
     };
     match checked {

@@ -118,6 +118,9 @@ core-foundation = "0.10"
 # macOS Keychain credential backend (src/credentials/macos_keychain.rs).
 security-framework = "3"
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 # The echo canceller's tests run minutes of audio through AEC3; unoptimized
 # that takes tens of seconds.
 [profile.dev.package.sonora]
