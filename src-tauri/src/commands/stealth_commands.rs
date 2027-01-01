@@ -309,47 +309,152 @@ fn sync_macos(app: &AppHandle) {
 #[cfg(not(target_os = "macos"))]
 fn sync_macos(_app: &AppHandle) {}
 
-/// macOS: let the overlay float over full-screen apps. A meeting in full
-/// screen gets its own Space, which other apps' windows don't join by
-/// default, so the overlay vanished there. Not tied to stealth. Windows needs
-/// nothing: always-on-top already covers full-screen apps.
+/// macOS: let the overlay float over full-screen apps. A meeting or a video in
+/// full screen gets its own Space. Joining every Space isn't enough to be let
+/// in there: while NexQ has a Dock icon, macOS only admits a non-activating
+/// panel, so a plain window vanished as soon as something went full screen.
+/// (Under stealth NexQ has no Dock icon and plain windows are admitted too.)
+/// Windows needs nothing: always-on-top already covers full-screen apps.
 #[cfg(target_os = "macos")]
 pub fn float_over_full_screen<R: Runtime>(window: &Window<R>) {
     let target = window.clone();
     // AppKit must only be touched from the main thread.
-    let queued = window.run_on_main_thread(move || match target.ns_window() {
-        // SAFETY: `ptr` is the live NSWindow backing this Tauri window.
-        Ok(ptr) if !ptr.is_null() => unsafe { macos_spaces::join_all_spaces(ptr) },
-        Ok(_) => log::warn!("Full screen: NSWindow pointer was null for '{}'", target.label()),
-        Err(e) => log::warn!("Full screen: no NSWindow for '{}': {e}", target.label()),
+    let queued = window.run_on_main_thread(move || {
+        let label = target.label();
+        match target.ns_window() {
+            // SAFETY: `ptr` is the live NSWindow backing this Tauri window.
+            Ok(ptr) if !ptr.is_null() => unsafe {
+                // Still joins the ordinary Spaces if it can't become a panel.
+                if let Err(e) = macos_spaces::become_panel(ptr) {
+                    log::warn!("Full screen: '{label}' can't float over full-screen apps: {e}");
+                }
+                macos_spaces::join_all_spaces(ptr);
+            },
+            Ok(_) => log::warn!("Full screen: NSWindow pointer was null for '{label}'"),
+            Err(e) => log::warn!("Full screen: no NSWindow for '{label}': {e}"),
+        }
     });
     if let Err(e) = queued {
         log::warn!("Full screen: couldn't reach the main thread: {e}");
     }
 }
 
-/// NSWindow collection behavior (AppKit), set through the Objective-C
-/// runtime like `setSharingType` above.
+/// NSWindow class, style and collection behavior (AppKit), set through the
+/// Objective-C runtime like `setSharingType` above.
 #[cfg(target_os = "macos")]
 mod macos_spaces {
-    use objc2::msg_send;
-    use objc2::runtime::AnyObject;
+    use std::ffi::{c_void, CStr};
+
+    use objc2::ffi::{class_getInstanceSize, object_setClass};
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder};
+    use objc2::{msg_send, sel};
 
     // NSWindowCollectionBehavior bits.
     const CAN_JOIN_ALL_SPACES: usize = 1 << 0;
     const MOVE_TO_ACTIVE_SPACE: usize = 1 << 1;
     const FULL_SCREEN_AUXILIARY: usize = 1 << 8;
+    /// NSWindowStyleMaskNonactivatingPanel. Only an NSPanel accepts it.
+    const NONACTIVATING_PANEL: usize = 1 << 7;
+
+    const TAO_CLASS: &CStr = c"TaoWindow";
+    const PANEL_CLASS: &CStr = c"NexQFloatingPanel";
 
     /// Show the window on every Space, including a full-screen app's.
     /// CanJoinAllSpaces and MoveToActiveSpace are exclusive.
     ///
     /// # Safety
     /// `ns_window` must point to a live NSWindow, on the main thread.
-    pub unsafe fn join_all_spaces(ns_window: *mut std::ffi::c_void) {
+    pub unsafe fn join_all_spaces(ns_window: *mut c_void) {
         let ns_window: &AnyObject = &*(ns_window as *const AnyObject);
         let current: usize = msg_send![ns_window, collectionBehavior];
         let wanted = (current & !MOVE_TO_ACTIVE_SPACE) | CAN_JOIN_ALL_SPACES | FULL_SCREEN_AUXILIARY;
         let _: () = msg_send![ns_window, setCollectionBehavior: wanted];
+    }
+
+    /// Turn tao's window into a non-activating NSPanel: it takes clicks and
+    /// typing while the app underneath stays active.
+    ///
+    /// tao can't create panels, so the live window changes class. Its own
+    /// fields stay where they are: a panel adds none to NSWindow's, and the
+    /// window is refused if that ever changes.
+    ///
+    /// # Safety
+    /// `ns_window` must point to a live tao window, on the main thread.
+    pub unsafe fn become_panel(ns_window: *mut c_void) -> Result<(), String> {
+        let object = ns_window.cast::<AnyObject>();
+        let window = &*object;
+        let class = panel_class()?;
+        let converted: Bool = msg_send![window, isKindOfClass: class];
+        if converted.as_bool() {
+            return Ok(());
+        }
+        let tao = AnyClass::get(TAO_CLASS).ok_or("tao's window class was not found")?;
+        let from_tao: Bool = msg_send![window, isKindOfClass: tao];
+        if !from_tao.as_bool() {
+            return Err(format!("its class is {}", window.class().name().to_string_lossy()));
+        }
+        // Observers (KVO) belong to the class they were added under: removing
+        // one after the change throws, which aborts NexQ. The webview observes
+        // its window, so it leaves the window for the change (dropping its
+        // observers) and then comes back (adding them under the new class).
+        let responder: Option<Retained<AnyObject>> = msg_send![window, firstResponder];
+        let content: Option<Retained<AnyObject>> = msg_send![window, contentView];
+        let _: () = msg_send![window, setContentView: None::<&AnyObject>];
+        // The window also observes itself until it is freed, so it never is:
+        // this retain stays. Each floating window exists once per run.
+        std::mem::forget(Retained::retain(object));
+        object_setClass(object, class);
+        // Back before the style changes: tao's resize handler expects a view.
+        let _: () = msg_send![window, setContentView: content.as_deref()];
+        // The default of a window, not of a panel.
+        let _: () = msg_send![window, setHidesOnDeactivate: Bool::NO];
+        let style: usize = msg_send![window, styleMask];
+        let _: () = msg_send![window, setStyleMask: style | NONACTIVATING_PANEL];
+        // AppKit tells the window server not to activate the app on a click
+        // only when a panel is created with the style, not when it comes later.
+        let responds: Bool = msg_send![window, respondsToSelector: sel!(_setPreventsActivation:)];
+        if responds.as_bool() {
+            let _: () = msg_send![window, _setPreventsActivation: Bool::YES];
+        }
+        let _: Bool = msg_send![window, makeFirstResponder: responder.as_deref()];
+        Ok(())
+    }
+
+    /// NSPanel, except that tao still decides whether the window takes the
+    /// keyboard: the overlay does, the captions don't (`focusable` in
+    /// tauri.conf.json). A borderless panel refuses it by default.
+    fn panel_class() -> Result<&'static AnyClass, String> {
+        if let Some(class) = AnyClass::get(PANEL_CLASS) {
+            return Ok(class);
+        }
+        let panel = AnyClass::get(c"NSPanel").ok_or("no NSPanel class")?;
+        let window = AnyClass::get(c"NSWindow").ok_or("no NSWindow class")?;
+        // SAFETY: both are registered classes.
+        let (window_size, panel_size) = unsafe { (class_getInstanceSize(window), class_getInstanceSize(panel)) };
+        if window_size != panel_size {
+            return Err(format!("NSPanel ({panel_size} bytes) isn't laid out like NSWindow ({window_size})"));
+        }
+        let tao = AnyClass::get(TAO_CLASS).ok_or("tao's window class was not found")?;
+        let can_become_key = sel!(canBecomeKeyWindow);
+        let method = tao.instance_method(can_become_key).ok_or("tao's window has no canBecomeKeyWindow")?;
+        let builder = ClassBuilder::new(PANEL_CLASS, panel).ok_or("the panel class is already taken")?;
+        let class = builder.register();
+        // SAFETY: the same selector and signature; the implementation reads a
+        // field of the tao window, which every instance of this class is.
+        let added = unsafe {
+            objc2::ffi::class_addMethod(
+                std::ptr::from_ref(class).cast_mut(),
+                can_become_key,
+                method.implementation(),
+                objc2::ffi::method_getTypeEncoding(method),
+            )
+        };
+        if added.as_bool() {
+            Ok(class)
+        } else {
+            Err("couldn't add canBecomeKeyWindow to the panel class".into())
+        }
     }
 }
 
@@ -816,6 +921,17 @@ mod tests {
         assert!(!is_taskbar_managed_label("captions"));
         assert!(!is_taskbar_managed_label("devlog"));
         assert!(!is_taskbar_managed_label("something-else"));
+    }
+
+    /// A floating window changes class in place, which is only safe while a
+    /// panel adds no fields of its own. Otherwise it stays a plain window and
+    /// doesn't show over full-screen apps.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_panel_is_laid_out_like_a_window() {
+        use objc2::{ffi::class_getInstanceSize, runtime::AnyClass};
+        let size = |name| unsafe { class_getInstanceSize(AnyClass::get(name).unwrap()) };
+        assert_eq!(size(c"NSPanel"), size(c"NSWindow"));
     }
 
     #[test]
