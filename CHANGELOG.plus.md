@@ -4,6 +4,12 @@ What changed in each NexQ Plus release. The update dialog reads this file;
 `npm run release:plus` adds an entry. Upstream NexQ's own history is in
 CHANGELOG.md.
 
+## [2.41.7](https://github.com/PLus123456/NexQ-Plus/compare/plus-v2.41.6...plus-v2.41.7) (2027-01-01)
+
+### Bug Fixes
+
+* **overlay:** show the meeting window and captions over full-screen apps on macOS
+
 ## [2.41.6](https://github.com/PLus123456/NexQ-Plus/compare/plus-v2.41.5...plus-v2.41.6) (2026-11-29)
 
 ### Bug Fixes
